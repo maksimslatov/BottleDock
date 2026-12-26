@@ -20,6 +20,20 @@ class RunnerTests(unittest.TestCase):
         self.runner.parent.mkdir()
         shutil.copy2(ENGINE / "runner", self.runner)
         self.env = os.environ.copy()
+        self.env["PATH"] = str(self.root)
+        self.env.pop("WINEESYNC", None)
+        self.exe = self.root / "Oyunum $(test) 1.EXE"
+        self.exe.touch()
+
+    def fake_wine(self, binary="wine"):
+        wine = self.root / binary
+        wine.write_text("""#!/bin/sh
+printf '%s\\n' "$0" "$@" "$WINEPREFIX" "$WINEDLLOVERRIDES" "$MTL_HUD_ENABLED" "$WINEESYNC"
+echo diagnostic >&2
+exit "${FAKE_RESULT:-0}"
+""")
+        wine.chmod(0o755)
+        return str(wine)
 
     def invoke(self, *args, ok=True):
         result = subprocess.run(
@@ -66,3 +80,50 @@ class RunnerTests(unittest.TestCase):
         path = Path(self.create()["bottle"]["path"])
         (path / ".renderer").write_text("invalid")
         self.invoke("list", "--json", ok=False)
+
+    def test_dry_run_without_wine_or_exe(self):
+        self.exe.unlink()
+        self.env.update(WINEPREFIX="old", WINEDLLOVERRIDES="old", MTL_HUD_ENABLED="1")
+        for renderer, dlls in [
+            ("d3dmetal", "dxgi,d3d11,d3d12,d3d12core=n,b"),
+            ("dxmt", "dxgi,d3d11,d3d10core=n,b"),
+            ("dxvk", "dxgi,d3d11,d3d10core,d3d9,d3d8=n,b"),
+        ]:
+            bottle = self.create(renderer, renderer)["bottle"]
+            plan = self.invoke("run", "--bottle", renderer, "--exe", self.exe.name, "--dry-run")
+            self.assertEqual(plan["command"], ["wine", str(self.exe)])
+            self.assertEqual(plan["env"], {
+                "WINEPREFIX": bottle["path"], "WINEDLLOVERRIDES": dlls,
+                "MTL_HUD_ENABLED": "0", "WINEESYNC": "1",
+            })
+        self.assertFalse((self.root / "logs").exists())
+
+    def test_run_matches_preview(self):
+        self.create()
+        wine = self.fake_wine("wine64")
+        self.env["WINEESYNC"] = "0"
+        args = ["run", "--bottle", "Oyun", "--exe", self.exe, "--hud"]
+        plan = self.invoke(*args, "--dry-run")
+        self.assertEqual(plan["command"], [wine, str(self.exe)])
+        self.assertEqual(plan["env"]["MTL_HUD_ENABLED"], "1")
+        self.assertEqual(plan["env"]["WINEESYNC"], "0")
+        self.assertFalse((self.root / "logs").exists())
+        result = self.invoke(*args)
+        log = self.root / "logs" / "Oyun.log"
+        self.assertEqual(result, {"ok": True, "log": str(log), "exit_code": 0})
+        self.assertEqual(log.read_text().splitlines(), [
+            *plan["command"], *plan["env"].values(), "diagnostic",
+        ])
+        self.env["FAKE_RESULT"] = "42"
+        self.assertIn("42", self.invoke(*args, ok=False)["error"])
+        self.assertEqual(log.read_text().count("diagnostic"), 2)
+
+    def test_run_errors(self):
+        args = ["run", "--bottle", "Oyun", "--exe"]
+        self.invoke(*args, self.exe, "--dry-run", ok=False)
+        self.create()
+        self.invoke(*args, self.exe, ok=False)
+        self.fake_wine()
+        self.invoke(*args, "missing.exe", ok=False)
+        self.invoke(*args, "bad.txt", "--dry-run", ok=False)
+        self.assertFalse((self.root / "logs").exists())

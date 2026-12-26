@@ -3,6 +3,9 @@
 
 import argparse
 import json
+import os
+import shutil
+import subprocess
 import sys
 import unicodedata
 from pathlib import Path
@@ -10,7 +13,13 @@ from pathlib import Path
 
 ENGINE = Path(__file__).resolve().parent
 BOTTLES = ENGINE / "bottles"
-RENDERERS = ("d3dmetal", "dxmt", "dxvk")
+LOGS = ENGINE.parent / "logs"
+# Prefer the renderer DLLs installed in the prefix, with Wine builtins as fallback.
+RENDERERS = {
+    "d3dmetal": "dxgi,d3d11,d3d12,d3d12core=n,b",
+    "dxmt": "dxgi,d3d11,d3d10core=n,b",
+    "dxvk": "dxgi,d3d11,d3d10core,d3d9,d3d8=n,b",
+}
 
 
 class Parser(argparse.ArgumentParser):
@@ -29,6 +38,11 @@ def parse_args():
     create.add_argument("--renderer", required=True, choices=RENDERERS)
     listing = commands.add_parser("list", allow_abbrev=False)
     listing.add_argument("--json", action="store_true", required=True)
+    run = commands.add_parser("run", allow_abbrev=False)
+    run.add_argument("--bottle", required=True)
+    run.add_argument("--exe", required=True)
+    run.add_argument("--hud", action="store_true")
+    run.add_argument("--dry-run", action="store_true")
     return parser.parse_args()
 
 
@@ -88,11 +102,54 @@ def list_bottles():
             if not path.is_symlink() and (path / ".renderer").is_file()]
 
 
+def log_path(bottle):
+    path = LOGS / (bottle["name"] + ".log")
+    if LOGS.is_symlink() or path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("Geçersiz log yolu")
+    return path
+
+
+def run_bottle(args):
+    bottle = get_bottle(args.bottle)
+    exe = Path(os.path.expanduser(args.exe)).absolute()
+    if exe.suffix.lower() != ".exe":
+        raise ValueError("Bir .exe dosyası belirtin")
+
+    wine = shutil.which("wine") or shutil.which("wine64")
+    command = [os.path.abspath(wine) if wine else "wine", str(exe)]
+    env = {
+        "WINEPREFIX": bottle["path"],
+        "WINEDLLOVERRIDES": RENDERERS[bottle["renderer"]],
+        "MTL_HUD_ENABLED": "1" if args.hud else "0",
+        "WINEESYNC": "0" if os.environ.get("WINEESYNC") == "0" else "1",
+    }
+    if args.dry_run:
+        return {"env": env, "command": command}
+    if not exe.is_file():
+        raise ValueError(f"Dosya bulunamadı: {exe}")
+    if not wine:
+        raise ValueError("PATH içinde wine veya wine64 bulunamadı")
+
+    path = log_path(bottle)
+    LOGS.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "ab") as log:
+        result = subprocess.run(
+            command, env={**os.environ, **env}, cwd=exe.parent,
+            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+        )
+    if result.returncode:
+        raise ValueError(f"Wine çıkış kodu {result.returncode}. Log: {path}")
+    return {"log": str(path), "exit_code": result.returncode}
+
+
 def dispatch(args):
     if args.action == "create":
         return {"bottle": create_bottle(args.name, args.renderer)}
     if args.action == "list":
         return {"bottles": list_bottles()}
+    if args.action == "run":
+        return run_bottle(args)
     raise ValueError("Bilinmeyen komut")
 
 
