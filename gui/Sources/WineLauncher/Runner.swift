@@ -1,0 +1,117 @@
+import Foundation
+
+struct Bottle: Decodable, Identifiable, Sendable {
+    let name: String
+    let renderer: String
+    var id: String { name }
+}
+
+struct Preview: Decodable, Sendable {
+    let command: [String]
+    let env: [String: String]
+}
+
+struct Runner: Sendable {
+    let root: URL
+
+    static var project: Runner {
+        // A separate engine worktree can be used before the two branches merge.
+        if let path = ProcessInfo.processInfo.environment["WINE_LAUNCHER_ROOT"] {
+            return Runner(root: URL(fileURLWithPath: path, isDirectory: true))
+        }
+        let sourceDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        return Runner(root: sourceDirectory.appending(path: "../../..").standardizedFileURL)
+    }
+
+    func list() async throws -> [Bottle] {
+        struct Listing: Decodable { let bottles: [Bottle] }
+        return try await call(["list", "--json"], as: Listing.self).bottles
+    }
+
+    func create(name: String, renderer: String) async throws -> Bottle {
+        struct Created: Decodable { let bottle: Bottle }
+        return try await call(["create", "--name", name, "--renderer", renderer], as: Created.self).bottle
+    }
+
+    func run(bottle: String, exe: URL, hud: Bool, dryRun: Bool) async throws -> Preview? {
+        var args = ["run", "--bottle", bottle, "--exe", exe.path]
+        if hud { args.append("--hud") }
+        if dryRun {
+            args.append("--dry-run")
+            return try await call(args, as: Preview.self)
+        }
+        _ = try await call(args, as: Status.self)
+        return nil
+    }
+
+    func logs(bottle: String) async throws -> String {
+        struct Output: Decodable { let logs: String }
+        return try await call(["logs", "--bottle", bottle], as: Output.self).logs
+    }
+
+    private struct Status: Decodable {
+        let ok: Bool
+        let error: String?
+    }
+
+    private struct Failure: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    private func call<T: Decodable & Sendable>(_ args: [String], as type: T.Type) async throws -> T {
+        let executable = root.appending(path: "engine/runner")
+        guard FileManager.default.isExecutableFile(atPath: executable.path) else {
+            throw Failure(message: "Runner bulunamadı veya çalıştırılamıyor: \(executable.path)")
+        }
+
+        let process = Process()
+        process.executableURL = executable
+        process.currentDirectoryURL = root
+        process.arguments = args
+        let stdout = Pipe()
+        let stderr = Pipe()
+        process.standardOutput = stdout
+        process.standardError = stderr
+        // Drain both pipes concurrently. Register for exit before launching so
+        // even a short-lived runner cannot finish before we start waiting.
+        async let output = read(stdout)
+        async let diagnostics = read(stderr)
+        let exitCode: Int32 = try await withCheckedThrowingContinuation { continuation in
+            process.terminationHandler = { task in
+                continuation.resume(returning: task.terminationStatus)
+            }
+            do {
+                try process.run()
+            } catch {
+                // No child will close the writers. Unblock both reads before unwinding.
+                process.terminationHandler = nil
+                try? stdout.fileHandleForWriting.close()
+                try? stderr.fileHandleForWriting.close()
+                continuation.resume(throwing: error)
+            }
+        }
+        let (data, errors) = try await (output, diagnostics)
+
+        let decoder = JSONDecoder()
+        let status = try? decoder.decode(Status.self, from: data)
+        guard status?.ok == true, exitCode == 0 else {
+            let diagnostic = String(decoding: errors, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            let stderrStatus = try? decoder.decode(Status.self, from: errors)
+            throw Failure(message: status?.error ?? stderrStatus?.error ??
+                (diagnostic.isEmpty ? "Runner geçersiz yanıt verdi." : diagnostic))
+        }
+        guard let value = try? decoder.decode(type, from: data) else {
+            throw Failure(message: "Runner yanıtı beklenen biçimde değil.")
+        }
+        return value
+    }
+
+    private func read(_ pipe: Pipe) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(with: Result { try pipe.fileHandleForReading.readToEnd() ?? Data() })
+            }
+        }
+    }
+}
