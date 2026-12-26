@@ -14,7 +14,7 @@ from pathlib import Path
 
 ENGINE = Path(__file__).resolve().parent
 BOTTLES = ENGINE / "bottles"
-SOURCES = Path("deps")
+DEFAULT_CACHE = "~/Library/Application Support/WineLauncher/cache/deps"
 LOGS = ENGINE.parent / "logs"
 LOG_TAIL_BYTES = 64 * 1024
 # Prefer the renderer DLLs installed in the prefix, with Wine builtins as fallback.
@@ -38,6 +38,12 @@ INSTALLERS = {
     "vcredist": ("vc_redist.x64.exe", "/install", "/quiet", "/norestart"),
     "dotnet": ("ndp48-x86-x64-allos-enu.exe", "/q", "/norestart"),
 }
+
+
+class MissingLocalSource(Exception):
+    def __init__(self, paths):
+        super().__init__("missing_local_source")
+        self.response = {"ok": False, "error": str(self), "missing": paths}
 
 
 class Parser(argparse.ArgumentParser):
@@ -271,7 +277,15 @@ def selected_dependencies(only, profile):
     return selected
 
 
-def dependency_plan(prefix, selected):
+def dependency_cache():
+    location = os.environ.get("WINE_LAUNCHER_DEPS_CACHE") or DEFAULT_CACHE
+    cache = Path(os.path.abspath(os.path.expanduser(location)))
+    if cache.is_symlink():
+        raise ValueError(f"Bağımlılık yolu sembolik bağlantı olamaz: {cache}")
+    return cache
+
+
+def dependency_plan(prefix, selected, cache):
     wine = find_wine()
     missing = {}
     sources = []
@@ -283,20 +297,18 @@ def dependency_plan(prefix, selected):
         missing[name] = [str(file) for file in files]
         if name in INSTALLERS:
             filename, *flags = INSTALLERS[name]
-            source = checked_path(ENGINE, SOURCES / filename)
+            source = checked_path(cache, Path(name) / filename)
             if not native_pe(source, dll=False):
                 sources.append(str(source))
             steps.append({"dependency": name, "command": [wine or "wine", str(source), *flags]})
         else:
             for relative in files:
-                source = checked_path(ENGINE, SOURCES / name / relative.name)
+                source = checked_path(cache, Path(name) / relative.name)
                 if not native_pe(source):
                     sources.append(str(source))
                 steps.append({"dependency": name, "source": str(source), "target": str(relative)})
     if steps and not checked_path(prefix, Path("system.reg")).exists():
         steps.insert(0, {"dependency": "wine", "command": [wine or "wine", "wineboot", "-i"]})
-    if not wine and any("command" in step for step in steps):
-        sources.append("wine|wine64 (PATH)")
     return {
         "wine": wine, "missing_host": [] if wine else ["wine"],
         "selected": selected, "missing": list(missing),
@@ -323,8 +335,8 @@ def install_dll(prefix, step):
 
 
 def install_dependencies(prefix, plan, log):
-    if plan["missing_sources"]:
-        raise ValueError("Eksik veya geçersiz kaynak: " + ", ".join(plan["missing_sources"]))
+    if not plan["wine"] and any("command" in step for step in plan["plan"]):
+        raise ValueError("PATH içinde wine veya wine64 bulunamadı")
     for step in plan["plan"]:
         log.write((json.dumps(step) + "\n").encode())
         if "command" not in step:
@@ -347,13 +359,20 @@ def install_dependencies(prefix, plan, log):
 def dependencies(args):
     bottle = get_bottle(args.name if args.name is not None else args.bottle)
     prefix = Path(bottle["path"])
-    profile = recommend(bottle, args.game)
+    cache = dependency_cache()
+    profile = {**recommend(bottle, args.game), "cache_dir": str(cache)}
     if args.action == "deps-recommend":
         return profile
     selected = selected_dependencies(getattr(args, "only", None), profile)
-    plan = dependency_plan(prefix, selected)
+    plan = dependency_plan(prefix, selected, cache)
     if args.action == "deps-check":
         return {**profile, **plan}
+    if plan["missing_sources"]:
+        error = MissingLocalSource(plan["missing_sources"])
+        if not args.dry_run:
+            with open_log(log_path(bottle)) as log:
+                log.write((json.dumps({"action": args.action, **error.response}) + "\n").encode())
+        raise error
     if args.dry_run:
         return {**profile, **plan, "dry_run": True}
 
@@ -387,6 +406,9 @@ def dispatch(args):
 def main():
     try:
         result = dispatch(parse_args())
+    except MissingLocalSource as exc:
+        print(json.dumps(exc.response))
+        return 1
     except (OSError, ValueError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}))
         return 1
