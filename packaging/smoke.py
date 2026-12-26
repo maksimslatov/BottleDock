@@ -30,7 +30,7 @@ def launch(contents, home, upgrade):
         runner.chmod(0o600)
     env = dict(HOME=str(home), CFFIXED_USER_HOME=str(home), PATH="/usr/bin:/bin:/usr/sbin:/sbin",
                LANG="en_US.UTF-8", USER=os.environ["USER"], TMPDIR=str(home))
-    with subprocess.Popen([contents / "MacOS/WineLauncher"], cwd="/", env=env,
+    with subprocess.Popen([contents / "MacOS/BottleDock"], cwd="/", env=env,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as gui:
         try:
             time.sleep(5)
@@ -78,6 +78,15 @@ def launch(contents, home, upgrade):
     prefix = root / "engine/bottles" / name
     assert bottle == dict(name=name, renderer="dxmt", path=str(prefix)) and os.access(prefix, os.W_OK)
     assert call("list", "--json")["bottles"] == [bottle]
+    cache = root / "cache/deps"
+    assert call("deps-check", name)["cache_dir"] == str(cache)
+    assert call("deps-recommend", name)["cache_dir"] == str(cache)
+    missing = call("deps-install", name, "--only", "vcredist", "--dry-run", ok=False)
+    assert missing == dict(ok=False, error="missing_local_source",
+                           missing=[str(cache / "vcredist/vc_redist.x64.exe")])
+    assert not cache.exists()
+    env["WINE_LAUNCHER_DEPS_CACHE"] = str(home / "Custom Cache")
+    assert call("deps-check", name)["cache_dir"] == env["WINE_LAUNCHER_DEPS_CACHE"]
     run = ("run", "--bottle", name, "--exe", str(exe), "--hud")
     preview = call(*run, "--dry-run")
     assert preview["env"]["WINEPREFIX"] == str(prefix) and preview["env"]["MTL_HUD_ENABLED"] == "1"

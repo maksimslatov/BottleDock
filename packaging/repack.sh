@@ -1,32 +1,45 @@
 #!/bin/sh
-# Rebuild the launcher and GUI using the signed app's engine and Python runtime.
+# Build from source into a new directory without importing an older app or cache.
 set -eu
-src=${1:?Usage: repack.sh WineLauncher.app new-output-directory}
-out=${2:?Missing output directory}
-here=$(cd "$(dirname "$0")" && pwd)
-app="$out/stage/WineLauncher.app"
-codesign --verify --deep --strict "$src"
-test -x "$src/Contents/MacOS/WineLauncherGUI"
-test -x "$src/Contents/Helpers/python3"
-test -f "$src/Contents/Resources/engine/runner"
+out=${1:?Usage: packaging/repack.sh new-output-directory}
 mkdir "$out"
-mkdir "$out/stage"
-ditto "$src" "$app"
+out=$(cd "$out" && pwd -P)
+cd "$(dirname "$0")/.."
+./packaging/build-gui.sh
+app="$out/stage/BottleDock.app"
+contents="$app/Contents"
+res="$contents/Resources"
+bin="$contents/MacOS"
+mkdir -p "$bin" "$res/engine"
 ln -s /Applications "$out/stage/Applications"
-for arch in arm64 x86_64; do
-    swiftc -O -swift-version 6 -parse-as-library -target "$arch-apple-macosx14.0" \
-        -module-cache-path "$out/cache" -module-name WineLauncher \
-        "$here"/../gui/Sources/WineLauncher/*.swift -o "$out/gui-$arch"
+cp packaging/Info.plist "$contents/"
+plutil -lint "$contents/Info.plist"
+version=$(plutil -extract CFBundleShortVersionString raw "$contents/Info.plist")
+cp engine/runner "$res/engine/runner"
+lipo -create gui/.build/arm64-apple-macosx/release/WineLauncher \
+    gui/.build/x86_64-apple-macosx/release/WineLauncher -output "$bin/WineLauncherGUI"
+strip -S -x "$bin/WineLauncherGUI"
+clang -O2 -Wall -Werror -fobjc-arc -arch arm64 -arch x86_64 -mmacosx-version-min=14.0 \
+    -framework Foundation packaging/WineLauncher.m -o "$bin/BottleDock"
+
+icons="$out/BottleDock.iconset"
+mkdir "$icons"
+for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" assets/BottleDock.png --out "$icons/icon_${size}x${size}.png" >/dev/null
+    double=$((size*2))
+    sips -z "$double" "$double" assets/BottleDock.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
 done
-lipo -create "$out/gui-arm64" "$out/gui-x86_64" -output "$out/WineLauncherGUI"
-codesign --force --sign - "$out/WineLauncherGUI"
-mv "$out/WineLauncherGUI" "$app/Contents/MacOS/WineLauncherGUI"
-clang -Wall -Werror -fobjc-arc -arch arm64 -arch x86_64 -mmacosx-version-min=14.0 \
-    -framework Foundation "$here/WineLauncher.m" -o "$out/WineLauncher"
-mv "$out/WineLauncher" "$app/Contents/MacOS/WineLauncher"
-plutil -lint "$app/Contents/Info.plist"
-codesign --force --sign - "$app"
-codesign --verify --deep --strict "$app"
-cmp "$src/Contents/Resources/engine/runner" "$app/Contents/Resources/engine/runner"
-hdiutil create -volname WineLauncher -srcfolder "$out/stage" -format UDZO "$out/WineLauncher.dmg"
-hdiutil verify "$out/WineLauncher.dmg"
+iconutil -c icns "$icons" -o "$res/BottleDock.icns"
+
+python3 packaging/runtime.py "$contents"
+for binary in "$contents"/Frameworks/* "$contents/Helpers/python3" "$bin/WineLauncherGUI"; do
+    codesign --force --sign - "$binary"
+done
+codesign --force --deep --sign - "$app"
+codesign --verify --deep --strict --verbose=2 "$app"
+cmp engine/runner "$res/engine/runner"
+"$contents/Helpers/python3" "$res/engine/runner" list --json
+dmg="$out/BottleDock-$version.dmg"
+hdiutil create -volname BottleDock -srcfolder "$out/stage" -format UDZO "$dmg"
+hdiutil verify "$dmg"
+shasum -a 256 "$dmg"

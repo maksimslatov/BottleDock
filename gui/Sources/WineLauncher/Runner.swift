@@ -44,8 +44,13 @@ struct Runner: Sendable {
         if let path = ProcessInfo.processInfo.environment["WINE_LAUNCHER_ROOT"] {
             return Runner(root: URL(fileURLWithPath: path, isDirectory: true))
         }
+        #if DEBUG
         let sourceDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         return Runner(root: sourceDirectory.appending(path: "../../..").standardizedFileURL)
+        #else
+        // Release builds must not embed the developer's source directory.
+        return Runner(root: URL(fileURLWithPath: FileManager.default.currentDirectoryPath))
+        #endif
     }
 
     func list() async throws -> [Bottle] {

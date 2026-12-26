@@ -8,7 +8,7 @@ struct WineLauncherApp: App {
     private let launcher = Launcher()
 
     var body: some Scene {
-        Window("Wine Launcher", id: "launcher") {
+        Window("BottleDock", id: "launcher") {
             LauncherView(launcher: launcher)
         }
         .defaultSize(width: 620, height: 520)

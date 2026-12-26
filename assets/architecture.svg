@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="300" viewBox="0 0 1000 300" role="img" aria-labelledby="title desc">
+  <title id="title">BottleDock mimarisi</title>
+  <desc id="desc">SwiftUI arayüzü JSON üzerinden Python runner ile haberleşir. Runner yerel cache'i okur, seçilen prefix ile Wine'ı çalıştırır ve günlükleri yazar.</desc>
+  <defs>
+    <linearGradient id="bg" x2="1" y2=".7">
+      <stop stop-color="#171336"/><stop offset="1" stop-color="#0b1930"/>
+    </linearGradient>
+    <marker id="arr" viewBox="0 0 8 8" markerWidth="6" markerHeight="6" refX="7" refY="4" orient="auto-start-reverse">
+      <path d="M0 0l8 4-8 4z" fill="#64e9df"/>
+    </marker>
+  </defs>
+  <rect width="1000" height="300" rx="24" fill="url(#bg)"/>
+  <g stroke="#354765" fill="#192746">
+    <rect x="40" y="84" width="230" height="132" rx="16"/>
+    <rect x="377" y="84" width="236" height="132" rx="16" fill="#0b373f" stroke="#39c4bf"/>
+    <rect x="725" y="26" width="235" height="68" rx="13"/>
+    <rect x="725" y="116" width="235" height="68" rx="13"/>
+    <rect x="725" y="206" width="235" height="68" rx="13"/>
+  </g>
+  <g stroke="#64e9df" stroke-width="2" fill="none" marker-end="url(#arr)">
+    <path d="M271 150H375" marker-start="url(#arr)"/>
+    <path d="M724 60H680Q666 60 666 74V110Q666 122 652 122H615"/>
+    <path d="M614 150H723"/>
+    <path d="M614 178H652Q666 178 666 192V226Q666 240 680 240H723"/>
+    <g marker-end="none" stroke-linecap="round">
+      <rect x="137" y="105" width="36" height="25" rx="4"/><path d="M138 113h34"/>
+      <path d="M478 105l11 12-11 12m17 0h16"/>
+    </g>
+  </g>
+  <g text-anchor="middle" font-family="Helvetica,Arial,sans-serif" fill="#f4f7ff">
+    <g font-weight="bold" font-size="23">
+      <text x="155" y="164">BottleDock</text><text x="495" y="164">engine/runner</text>
+    </g>
+    <g font-weight="bold" font-size="18">
+      <text x="842" y="54">Yerel kaynaklar</text><text x="842" y="144">Wine</text><text x="842" y="234">Günlükler</text>
+    </g>
+    <g fill="#c6d2ea" font-size="16">
+      <text x="155" y="190">SwiftUI · macOS</text><text x="495" y="190">Python · CLI</text>
+      <text x="842" y="77">cache/deps/</text><text x="842" y="167">Seçili WINEPREFIX</text><text x="842" y="257">logs/&lt;bottle&gt;.log</text>
+    </g>
+    <text x="323" y="137" font-size="15" fill="#64e9df">JSON</text>
+  </g>
+</svg>

@@ -1,4 +1,4 @@
-# Wine Launcher
+# BottleDock
 
 macOS 14 ve üzeri, Swift 6 ve çalıştırılabilir bir `engine/runner` gerekir.
 Proje kökünden başlatın.

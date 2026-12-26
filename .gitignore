@@ -1,0 +1,11 @@
+.DS_Store
+/logs/
+/dist/
+*.app/
+*.dmg
+*.pkg
+*.exe
+*.dll
+.env
+.env.*
+__pycache__/
