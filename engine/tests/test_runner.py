@@ -127,3 +127,30 @@ exit "${FAKE_RESULT:-0}"
         self.invoke(*args, "missing.exe", ok=False)
         self.invoke(*args, "bad.txt", "--dry-run", ok=False)
         self.assertFalse((self.root / "logs").exists())
+
+    def test_log_tail(self):
+        args = ["logs", "--bottle", "Oyun"]
+        self.invoke(*args, ok=False)
+        self.create()
+        self.assertEqual(self.invoke(*args), {"ok": True, "logs": ""})
+        self.fake_wine()
+        self.invoke("run", "--bottle", "Oyun", "--exe", self.exe)
+        path = self.root / "logs" / "Oyun.log"
+        self.assertEqual(self.invoke(*args)["logs"], path.read_text())
+        path.write_bytes(b"old" + b"x" * 70000 + b"\xffend\n")
+        tail = self.invoke(*args)["logs"]
+        self.assertNotIn("old", tail)
+        self.assertEqual(len(tail), 65536)
+        self.assertTrue(tail.endswith("\ufffdend\n"))
+
+    def test_symlinks(self):
+        path = Path(self.create()["bottle"]["path"])
+        (path.parent / "alias").symlink_to(path)
+        self.invoke("logs", "--bottle", "alias", ok=False)
+        self.fake_wine()
+        logs = self.root / "logs"
+        logs.mkdir()
+        (logs / "Oyun.log").symlink_to(self.exe)
+        self.invoke("logs", "--bottle", "Oyun", ok=False)
+        self.invoke("run", "--bottle", "Oyun", "--exe", self.exe, ok=False)
+        self.assertEqual(self.exe.read_bytes(), b"")
