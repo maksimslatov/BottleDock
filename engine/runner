@@ -7,19 +7,36 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import unicodedata
 from pathlib import Path
 
 
 ENGINE = Path(__file__).resolve().parent
 BOTTLES = ENGINE / "bottles"
+SOURCES = Path("deps")
 LOGS = ENGINE.parent / "logs"
 LOG_TAIL_BYTES = 64 * 1024
 # Prefer the renderer DLLs installed in the prefix, with Wine builtins as fallback.
 RENDERERS = {
-    "d3dmetal": "dxgi,d3d11,d3d12,d3d12core=n,b",
-    "dxmt": "dxgi,d3d11,d3d10core=n,b",
-    "dxvk": "dxgi,d3d11,d3d10core,d3d9,d3d8=n,b",
+    "d3dmetal": ("dxgi", "d3d11", "d3d12", "d3d12core"),
+    "dxmt": ("dxgi", "d3d11", "d3d10core"),
+    "dxvk": ("dxgi", "d3d11", "d3d10core", "d3d9", "d3d8"),
+}
+SYSTEM32 = Path("drive_c/windows/system32")
+PROBES = {
+    name: [SYSTEM32 / (dll + ".dll") for dll in dlls]
+    for name, dlls in RENDERERS.items()
+}
+PROBES["dxmt"].append(SYSTEM32 / "winemetal.dll")
+PROBES.update({
+    "vcredist": [SYSTEM32 / "vcruntime140.dll", SYSTEM32 / "msvcp140.dll"],
+    "dotnet": [Path("drive_c/windows/Microsoft.NET/Framework64/v4.0.30319/clr.dll")],
+    "d3dcompiler": [SYSTEM32 / "d3dcompiler_47.dll"],
+})
+INSTALLERS = {
+    "vcredist": ("vc_redist.x64.exe", "/install", "/quiet", "/norestart"),
+    "dotnet": ("ndp48-x86-x64-allos-enu.exe", "/q", "/norestart"),
 }
 
 
@@ -46,6 +63,17 @@ def parse_args():
     run.add_argument("--dry-run", action="store_true")
     logs = commands.add_parser("logs", allow_abbrev=False)
     logs.add_argument("--bottle", required=True)
+    for action in ("deps-check", "deps-recommend", "deps-install"):
+        deps = commands.add_parser(action, allow_abbrev=False)
+        target = deps.add_mutually_exclusive_group(required=True)
+        target.add_argument("name", nargs="?")
+        target.add_argument("--bottle")
+        deps.add_argument("--game", choices=("gtav",))
+        if action == "deps-install":
+            selection = deps.add_mutually_exclusive_group()
+            selection.add_argument("--preset", choices=("recommended",))
+            selection.add_argument("--only", nargs="+", action="extend")
+            deps.add_argument("--dry-run", action="store_true")
     return parser.parse_args()
 
 
@@ -124,17 +152,28 @@ def read_logs(name):
         return log.read(LOG_TAIL_BYTES).decode("utf-8", errors="replace")
 
 
+def find_wine():
+    wine = shutil.which("wine") or shutil.which("wine64")
+    return os.path.abspath(wine) if wine else None
+
+
+def open_log(path):
+    LOGS.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    return os.fdopen(fd, "ab", buffering=0)
+
+
 def run_bottle(args):
     bottle = get_bottle(args.bottle)
     exe = Path(os.path.expanduser(args.exe)).absolute()
     if exe.suffix.lower() != ".exe":
         raise ValueError("Bir .exe dosyası belirtin")
 
-    wine = shutil.which("wine") or shutil.which("wine64")
-    command = [os.path.abspath(wine) if wine else "wine", str(exe)]
+    wine = find_wine()
+    command = [wine or "wine", str(exe)]
     env = {
         "WINEPREFIX": bottle["path"],
-        "WINEDLLOVERRIDES": RENDERERS[bottle["renderer"]],
+        "WINEDLLOVERRIDES": ",".join(RENDERERS[bottle["renderer"]]) + "=n,b",
         "MTL_HUD_ENABLED": "1" if args.hud else "0",
         "WINEESYNC": "0" if os.environ.get("WINEESYNC") == "0" else "1",
     }
@@ -146,9 +185,7 @@ def run_bottle(args):
         raise ValueError("PATH içinde wine veya wine64 bulunamadı")
 
     path = log_path(bottle)
-    LOGS.mkdir(mode=0o700, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "ab") as log:
+    with open_log(path) as log:
         result = subprocess.run(
             command, env={**os.environ, **env}, cwd=exe.parent,
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
@@ -156,6 +193,181 @@ def run_bottle(args):
     if result.returncode:
         raise ValueError(f"Wine çıkış kodu {result.returncode}. Log: {path}")
     return {"log": str(path), "exit_code": result.returncode}
+
+
+def apple_silicon():
+    if sys.platform != "darwin":
+        return False
+    if os.uname().machine in ("arm64", "arm64e"):
+        return True
+    # An Intel Python running under Rosetta reports x86_64.
+    translated = subprocess.run(
+        ["/usr/sbin/sysctl", "-in", "sysctl.proc_translated"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    return translated.stdout.strip() == b"1"
+
+
+def recommend(bottle, game):
+    silicon = apple_silicon()
+    renderer = bottle["renderer"]
+    host = "apple-silicon" if silicon else "generic"
+    recommended = ["vcredist", renderer]
+    if game == "gtav" or (silicon and renderer in ("dxmt", "d3dmetal")):
+        recommended.append("d3dcompiler")
+    return {
+        "bottle": bottle, "apple_silicon": silicon, "game": game,
+        "profile": f"{host}-{game or 'default'}-{renderer}",
+        "recommended": recommended,
+    }
+
+
+def checked_path(root, relative):
+    path = root
+    for part in relative.parts:
+        path /= part
+        if path.is_symlink():
+            raise ValueError(f"Bağımlılık yolu sembolik bağlantı olamaz: {path}")
+    if path.exists() and not path.is_file():
+        raise ValueError(f"Geçersiz bağımlılık dosyası: {path}")
+    return path
+
+
+def native_pe(path, dll=True):
+    """Check PE type and reject Wine placeholders. Installers may be x86 bootstrappers."""
+    if not path.is_file():
+        return False
+    with path.open("rb") as stream:
+        dos = stream.read(96)
+        if (dos[:2] != b"MZ" or len(dos) < 64
+                or dos[64:].startswith((b"Wine builtin DLL", b"Wine placeholder DLL"))):
+            return False
+        stream.seek(int.from_bytes(dos[60:64], "little"))
+        header = stream.read(24)
+    if len(header) != 24 or header[:4] != b"PE\0\0":
+        return False
+    machine = int.from_bytes(header[4:6], "little")
+    is_dll = bool(int.from_bytes(header[22:24], "little") & 0x2000)
+    return is_dll == dll and (machine == 0x8664 or (not dll and machine == 0x14C))
+
+
+def missing_files(prefix, dependency):
+    return [relative for relative in PROBES[dependency]
+            if not native_pe(checked_path(prefix, relative))]
+
+
+def selected_dependencies(only, profile):
+    if not only:
+        return profile["recommended"]
+    selected = []
+    for token in only:
+        for name in token.split(","):
+            if name not in PROBES:
+                raise ValueError(f"Geçersiz bağımlılık: {name}")
+            if name in RENDERERS and name != profile["bottle"]["renderer"]:
+                raise ValueError(f"Bottle renderer'ı ile uyumsuz: {name}")
+            if name not in selected:
+                selected.append(name)
+    return selected
+
+
+def dependency_plan(prefix, selected):
+    wine = find_wine()
+    missing = {}
+    sources = []
+    steps = []
+    for name in selected:
+        files = missing_files(prefix, name)
+        if not files:
+            continue
+        missing[name] = [str(file) for file in files]
+        if name in INSTALLERS:
+            filename, *flags = INSTALLERS[name]
+            source = checked_path(ENGINE, SOURCES / filename)
+            if not native_pe(source, dll=False):
+                sources.append(str(source))
+            steps.append({"dependency": name, "command": [wine or "wine", str(source), *flags]})
+        else:
+            for relative in files:
+                source = checked_path(ENGINE, SOURCES / name / relative.name)
+                if not native_pe(source):
+                    sources.append(str(source))
+                steps.append({"dependency": name, "source": str(source), "target": str(relative)})
+    if steps and not checked_path(prefix, Path("system.reg")).exists():
+        steps.insert(0, {"dependency": "wine", "command": [wine or "wine", "wineboot", "-i"]})
+    if not wine and any("command" in step for step in steps):
+        sources.append("wine|wine64 (PATH)")
+    return {
+        "wine": wine, "missing_host": [] if wine else ["wine"],
+        "selected": selected, "missing": list(missing),
+        "missing_files": missing, "missing_sources": sources, "plan": steps,
+    }
+
+
+def install_dll(prefix, step):
+    # Wine may have populated system32 since preflight. Replace the directory
+    # entry atomically so we never write through a shared Wine hard link.
+    target = checked_path(prefix, Path(step["target"]))
+    if native_pe(target):
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temp:
+        staged = Path(temp.name)
+    try:
+        shutil.copyfile(step["source"], staged)
+        if not native_pe(staged):
+            raise ValueError(f"Geçersiz DLL: {step['source']}")
+        staged.replace(target)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def install_dependencies(prefix, plan, log):
+    if plan["missing_sources"]:
+        raise ValueError("Eksik veya geçersiz kaynak: " + ", ".join(plan["missing_sources"]))
+    for step in plan["plan"]:
+        log.write((json.dumps(step) + "\n").encode())
+        if "command" not in step:
+            install_dll(prefix, step)
+            continue
+        name = step["dependency"]
+        result = subprocess.run(
+            step["command"], cwd=prefix, env={**os.environ, "WINEPREFIX": str(prefix)},
+            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+        )
+        if result.returncode:
+            raise ValueError(f"{name} çıkış kodu {result.returncode}")
+        if name in INSTALLERS and missing_files(prefix, name):
+            raise ValueError(f"Kurulum doğrulanamadı: {name}")
+    for name in plan["selected"]:
+        if missing_files(prefix, name):
+            raise ValueError(f"Kurulum doğrulanamadı: {name}")
+
+
+def dependencies(args):
+    bottle = get_bottle(args.name if args.name is not None else args.bottle)
+    prefix = Path(bottle["path"])
+    profile = recommend(bottle, args.game)
+    if args.action == "deps-recommend":
+        return profile
+    selected = selected_dependencies(getattr(args, "only", None), profile)
+    plan = dependency_plan(prefix, selected)
+    if args.action == "deps-check":
+        return {**profile, **plan}
+    if args.dry_run:
+        return {**profile, **plan, "dry_run": True}
+
+    path = log_path(bottle)
+    with open_log(path) as log:
+        log.write((json.dumps({"action": args.action, "selected": selected}) + "\n").encode())
+        try:
+            install_dependencies(prefix, plan, log)
+        except (OSError, ValueError) as exc:
+            log.write((str(exc) + "\n").encode())
+            raise ValueError(f"{exc}. Log: {path}") from exc
+        log.write(b"deps-install OK\n")
+    return {**profile, "selected": selected, "dry_run": False,
+            "installed": plan["missing"], "log": str(path)}
 
 
 def dispatch(args):
@@ -167,6 +379,8 @@ def dispatch(args):
         return run_bottle(args)
     if args.action == "logs":
         return {"logs": read_logs(args.bottle)}
+    if args.action.startswith("deps-"):
+        return dependencies(args)
     raise ValueError("Bilinmeyen komut")
 
 

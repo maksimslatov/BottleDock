@@ -1,17 +1,19 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ENGINE = Path(__file__).resolve().parents[1]
 
 
-class RunnerTests(unittest.TestCase):
+class RunnerCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(dir=ENGINE)
         self.addCleanup(tmp.cleanup)
@@ -53,6 +55,8 @@ exit "${FAKE_RESULT:-0}"
     def create(self, name="Oyun", renderer="dxmt", **kwargs):
         return self.invoke("create", "--name", name, "--renderer", renderer, **kwargs)
 
+
+class RunnerTests(RunnerCase):
     def test_create_and_list(self):
         self.assertEqual(self.invoke("list", "--json"), {"ok": True, "bottles": []})
         bottles = []
@@ -154,3 +158,166 @@ exit "${FAKE_RESULT:-0}"
         self.invoke("logs", "--bottle", "Oyun", ok=False)
         self.invoke("run", "--bottle", "Oyun", "--exe", self.exe, ok=False)
         self.assertEqual(self.exe.read_bytes(), b"")
+
+
+def write_pe(path, dll=True, machine=0x8664, builtin=False):
+    # Minimal DOS and COFF headers for the file probes, never executed.
+    header = bytearray(152)
+    header[:2] = b"MZ"
+    header[60] = 128
+    if builtin:
+        header[64:80] = b"Wine builtin DLL"
+    header[128:132] = b"PE\0\0"
+    header[132:134] = machine.to_bytes(2, "little")
+    if dll:
+        header[151] = 0x20
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(header)
+
+
+class DependencyTests(RunnerCase):
+    def setUp(self):
+        super().setUp()
+        self.prefix = Path(self.create()["bottle"]["path"])
+        self.system = self.prefix / "drive_c/windows/system32"
+        self.sources = self.runner.parent / "deps"
+
+    def test_profiles(self):
+        recommend = runpy.run_path(str(self.runner))["recommend"]
+        for silicon in (True, False):
+            with patch.dict(recommend.__globals__, apple_silicon=lambda: silicon):
+                for renderer in ("dxmt", "d3dmetal", "dxvk"):
+                    bottle = {"renderer": renderer}
+                    result = recommend(bottle, None)
+                    expected = ["vcredist", renderer]
+                    if silicon and renderer != "dxvk":
+                        expected.append("d3dcompiler")
+                    self.assertEqual(result["recommended"], expected)
+                    self.assertEqual(result["apple_silicon"], silicon)
+                    self.assertEqual(recommend(bottle, "gtav")["recommended"],
+                                     ["vcredist", renderer, "d3dcompiler"])
+
+    def test_missing_sources_and_preview(self):
+        for renderer, specific in [("dxmt", "winemetal"), ("d3dmetal", "d3d12"), ("dxvk", "d3d9")]:
+            bottle = self.create(renderer, renderer)["bottle"]
+            args = [renderer, "--game", "gtav"]
+            profile = self.invoke("deps-recommend", *args)
+            check = self.invoke("deps-check", "--bottle", *args)
+            preview = self.invoke("deps-install", *args, "--preset", "recommended", "--dry-run")
+            self.assertEqual(check["profile"], profile["profile"])
+            self.assertEqual(check["missing"], profile["recommended"])
+            self.assertEqual(preview, {**check, "dry_run": True})
+            self.assertIn("drive_c/windows/system32/" + specific + ".dll",
+                          check["missing_files"][renderer])
+            self.assertIn(str(self.sources / renderer / "dxgi.dll"), check["missing_sources"])
+            self.assertIsNone(check["wine"])
+            self.assertEqual(check["missing_host"], ["wine"])
+            self.assertEqual([p.name for p in Path(bottle["path"]).iterdir()], [".renderer"])
+        self.assertFalse((self.root / "logs").exists())
+
+    def test_invalid_selection(self):
+        for args in [
+            [], ["missing"], ["../Oyun"], ["Oyun", "--game", "unknown"],
+            ["Oyun", "--only", "dxvk"], ["Oyun", "--only", "../dotnet"],
+            ["Oyun", "--only", "vcredist", "--preset", "recommended"],
+            ["Oyun", "--only", "vcredist,"], ["Oyun", "--bottle", "Oyun"],
+        ]:
+            self.invoke("deps-install", *args, ok=False)
+        self.assertFalse((self.root / "logs").exists())
+
+    def test_preflight_prevents_partial_install(self):
+        self.fake_wine()
+        write_pe(self.sources / "vc_redist.x64.exe", dll=False, machine=0x14C)
+        write_pe(self.sources / "dxmt/dxgi.dll", machine=0x14C)
+        args = ["deps-install", "Oyun", "--only", "vcredist,dxmt", "--only", "dxmt"]
+        plan = self.invoke(*args, "--dry-run")
+        self.assertEqual(plan["selected"], ["vcredist", "dxmt"])
+        self.assertIn(str(self.sources / "dxmt/dxgi.dll"), plan["missing_sources"])
+        error = self.invoke(*args, ok=False)["error"]
+        self.assertIn("d3d11.dll", error)
+        log = self.invoke("logs", "--bottle", "Oyun")["logs"]
+        self.assertIn("d3d11.dll", log)
+        self.assertNotIn("diagnostic", log)
+        self.assertFalse(self.system.exists())
+
+    def test_wine_required_for_fresh_prefix(self):
+        write_pe(self.sources / "d3dcompiler/d3dcompiler_47.dll")
+        args = ["deps-install", "Oyun", "--only", "d3dcompiler"]
+        preview = self.invoke(*args, "--dry-run")
+        self.assertEqual(preview["missing_sources"], ["wine|wine64 (PATH)"])
+        self.assertIn("wine64", self.invoke(*args, ok=False)["error"])
+        self.assertFalse(self.system.exists())
+
+    def test_only_missing_dlls_are_replaced(self):
+        (self.prefix / "system.reg").touch()
+        write_pe(self.system / "dxgi.dll")
+        dxgi = (self.system / "dxgi.dll").stat()
+        write_pe(self.system / "d3d11.dll", builtin=True)
+        shared = self.root / "shared.dll"
+        os.link(self.system / "d3d11.dll", shared)
+        for name in ("d3d11.dll", "winemetal.dll", "d3d10core.dll"):
+            write_pe(self.sources / "dxmt" / name)
+        args = ["deps-install", "Oyun", "--only", "dxmt"]
+        plan = self.invoke(*args, "--dry-run")
+        self.assertEqual(len(plan["plan"]), 3)
+        self.assertEqual(plan["missing_sources"], [])
+        self.assertEqual(self.invoke(*args)["installed"], ["dxmt"])
+        self.assertEqual((self.system / "dxgi.dll").stat().st_ino, dxgi.st_ino)
+        self.assertIn(b"Wine builtin DLL", shared.read_bytes())
+        self.assertNotIn(b"Wine builtin DLL", (self.system / "d3d11.dll").read_bytes())
+        self.assertEqual(self.invoke(*args)["installed"], [])
+        self.assertNotIn("dxmt", self.invoke("deps-check", "Oyun")["missing"])
+
+    def test_install_rechecks_runtime_and_logs_failures(self):
+        wine = self.fake_wine("wine64")
+        (self.prefix / "system.reg").touch()
+        write_pe(self.sources / "ndp48-x86-x64-allos-enu.exe", dll=False)
+        args = ["deps-install", "Oyun", "--only", "dotnet"]
+        self.assertEqual(self.invoke(*args, "--dry-run")["plan"][0]["command"][0], wine)
+        self.assertIn("doğrulanamadı", self.invoke(*args, ok=False)["error"])
+        self.env["FAKE_RESULT"] = "42"
+        self.assertIn("42", self.invoke(*args, ok=False)["error"])
+        log = self.invoke("logs", "--bottle", "Oyun")["logs"]
+        self.assertEqual(log.count("diagnostic"), 2)
+        self.assertIn("42", log)
+
+    def test_full_install_and_bottle_isolation(self):
+        other = Path(self.create("Diğer")["bottle"]["path"])
+        self.env["WINEPREFIX"] = str(other)
+        write_pe(self.sources / "vc_redist.x64.exe", dll=False)
+        for name in ("dxgi", "d3d11", "winemetal", "d3d10core"):
+            write_pe(self.sources / "dxmt" / (name + ".dll"))
+        write_pe(self.sources / "d3dcompiler/d3dcompiler_47.dll")
+        wine = self.root / "wine"
+        wine.write_text("""#!/bin/sh
+set -e
+echo "$WINEPREFIX $*" >&2
+case "$1" in
+    wineboot) echo init > "$WINEPREFIX/system.reg" ;;
+    */vc_redist.x64.exe)
+        test -f "$WINEPREFIX/system.reg"
+        dir="$WINEPREFIX/drive_c/windows/system32"
+        /bin/mkdir -p "$dir"
+        /bin/cp "$FIXTURE" "$dir/vcruntime140.dll"
+        /bin/cp "$FIXTURE" "$dir/msvcp140.dll" ;;
+    *) exit 1 ;;
+esac
+""")
+        wine.chmod(0o755)
+        self.env["FIXTURE"] = str(self.sources / "dxmt/dxgi.dll")
+        args = ["--bottle", "Oyun", "--game", "gtav"]
+        self.assertEqual(self.invoke("deps-install", *args, "--dry-run")["missing_sources"], [])
+        self.assertFalse((self.prefix / "system.reg").exists())
+        data = self.invoke("deps-install", *args)
+        self.assertEqual(data["installed"], data["recommended"])
+        self.assertEqual(self.invoke("deps-check", *args)["missing"], [])
+        self.assertIn("/install /quiet /norestart", Path(data["log"]).read_text())
+        self.assertEqual([p.name for p in other.iterdir()], [".renderer"])
+
+    def test_linked_dependencies_rejected(self):
+        (self.prefix / "drive_c").symlink_to(self.root)
+        self.invoke("deps-install", "Oyun", ok=False)
+        (self.prefix / "drive_c").unlink()
+        self.sources.symlink_to(self.root)
+        self.invoke("deps-install", "Oyun", ok=False)
+        self.assertFalse((self.root / "windows").exists())
