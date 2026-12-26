@@ -7,10 +7,10 @@
 
 1. macOS 14 veya daha yeni bir sürümde DMG’yi açın. **BottleDock.app** dosyasını Applications klasörüne sürükleyin.
 2. Bottle için bir isim ve `d3dmetal`, `dxmt` veya `dxvk` seçin. Her bottle oyun dosyalarını, kayıt defterini ve ayarlarını ayrı bir Wine prefix’inde tutar.
-3. **En İyi Bağımlılıkları Seç** ile önerileri inceleyin. **Dry Run** açıkken **Eksik Bağımlılıkları Yükle** seçeneği kurulum planını veya eksik kaynak yollarını gösterir.
+3. **Bağımlılıkları Denetle** ile Wine, Rosetta, grafik ve medya desteğini inceleyin. **Dry Run** açıkken **Planı Göster** düğmesi indirme adreslerini ve komutları gösterir. Dry Run’ı kapatıp **Eksikleri İndir ve Yükle** ile kurulumu başlatın.
 4. **.exe Seç** ile güvendiğiniz bir dosya seçin. **Oyunu Başlat** düğmesi Dry Run açıkken komutu gösterir. Gerçek kurulum veya çalıştırma için Dry Run’ı kapatın.
 
-**Gereksinimler.** Uygulama Apple Silicon ve Intel için derlenmiştir. Python çalışma ortamı pakete dahildir. Gerçek çalıştırma için macOS uyumlu Wine ve seçtiğiniz grafik katmanının sistem bileşenleri gerekir. Başlatıcı `PATH`, Homebrew ve Wine Stable dizinlerinde `wine` veya `wine64` arar. Windows yükleyicileri, renderer DLL’leri ve oyunlar dağıtıma dahil değildir.
+**Mac gereksinimleri.** Uygulama Apple Silicon ve Intel için derlenmiştir. Python pakete dahildir. D3DMetal için Apple Silicon gerekir. Apple Silicon üzerinde x86_64 Wine, [Rosetta](https://support.apple.com/102527) kullanır. Rosetta kurulumu kullanıcı onayı gerektirir. **Mac desteği** menüsünde Rosetta, isteğe bağlı GStreamer ve D3DMetal lisansı için bağlantılar bulunur.
 
 **İmza.** Uygulamada ad-hoc imza kullanılır. Apple noter onayı ve Developer ID imzası yoktur. Gatekeeper açılışı engelleyebilir. Sürüm sayfasındaki SHA-256 değerini indirdiğiniz dosyayla karşılaştırın.
 
@@ -31,14 +31,17 @@ SwiftUI, Python CLI’ını ayrı bir süreçte çalıştırır. Her çağrı st
 ├── logs/
 └── cache/deps/
     ├── vcredist/vc_redist.x64.exe
-    ├── d3dmetal/      dxgi.dll, d3d11.dll, d3d12.dll, d3d12core.dll
-    ├── dxmt/          dxgi.dll, d3d11.dll, d3d10core.dll, winemetal.dll
-    ├── dxvk/          dxgi.dll, d3d11.dll, d3d10core.dll, d3d9.dll, d3d8.dll
     ├── d3dcompiler/d3dcompiler_47.dll
-    └── dotnet/ndp48-x86-x64-allos-enu.exe  (isteğe bağlı)
+    ├── d3dmetal/3.0-3/         Game Porting Toolkit ve Wine
+    ├── dxmt/0.81-wine11/       Wine ve DXMT
+    ├── dxvk/                   x64 DLL’leri
+    ├── wine/11.0_1/            Gerektiğinde Wine Stable ve MoltenVK
+    └── dotnet/                 İsteğe bağlı .NET Framework 4.8
 ```
 
-`WINE_LAUNCHER_DEPS_CACHE` ile cache kökünü değiştirebilirsiniz. Runner yalnızca seçilen yerel dizini kullanır. Kaynak indirmez. `deps-check` yanıtında `cache_dir`, `missing_sources` ve `missing_host` alanlarını inceleyin. Eksik ya da geçersiz kaynak varsa `deps-install` tam dosya yollarıyla `missing_local_source` hatası verir. Yalnızca kullanma hakkınız olan, güvenilir 64 bit Windows bileşenlerini ekleyin. Dosya başlıkları kontrol edilir. Üretici ve sürüm doğrulaması yapılmaz.
+**İndirmeler.** BottleDock önce yerel kaynakları kullanır. Eksikler için Microsoft, [Gcenx](https://github.com/Gcenx/game-porting-toolkit/releases/tag/Game-Porting-Toolkit-3.0-3), [DXMT](https://github.com/3Shain/dxmt/releases/tag/v0.81) ve [DXVK](https://github.com/doitsujin/dxvk/releases/tag/v3.2.1) paketlerine HTTPS üzerinden erişir. Her indirme açılmadan önce sürümle sabitlenen SHA-256 değeriyle karşılaştırılır. Wine ve Windows bileşenleri DMG’ye dahil edilmez. Mac’teki mevcut Wine değiştirilmez. İndirdiğiniz bileşenlerin lisanslarını inceleyin.
+
+`WINE_LAUNCHER_DEPS_CACHE` ile dizini değiştirebilirsiniz. `--download-only` cache'i hazırlar ve prefix'e yazmaz. `--offline` yalnızca yerel kaynakları kullanır. `--dry-run` ağ isteği yapmaz. Ayrıntılar için [CLI kılavuzuna](engine/README.md) bakın.
 
 ## Komut satırı
 
@@ -50,7 +53,9 @@ Aşağıdaki örnekleri kaynak deposunun kökünde çalıştırın. Bu kullanım
 ./engine/runner deps-recommend "Oyun 1" --game gtav
 ./engine/runner deps-check "Oyun 1" --game gtav
 ./engine/runner deps-install "Oyun 1" --preset recommended --game gtav --dry-run
-./engine/runner deps-install "Oyun 1" --only vcredist,d3dcompiler --dry-run
+./engine/runner deps-install "Oyun 1" --download-only
+./engine/runner deps-install "Oyun 1" --offline
+./engine/runner deps-install "Oyun 1" --only wine --dry-run
 ./engine/runner run --bottle "Oyun 1" --exe "/Games/Oyun 1/game.exe" --hud --dry-run
 ./engine/runner logs --bottle "Oyun 1"
 ```

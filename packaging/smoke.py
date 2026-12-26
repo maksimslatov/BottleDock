@@ -81,7 +81,10 @@ def launch(contents, home, upgrade):
     cache = root / "cache/deps"
     assert call("deps-check", name)["cache_dir"] == str(cache)
     assert call("deps-recommend", name)["cache_dir"] == str(cache)
-    missing = call("deps-install", name, "--only", "vcredist", "--dry-run", ok=False)
+    download = call("deps-install", name, "--only", "vcredist", "--dry-run")
+    assert download["downloads"][0]["dependency"] == "vcredist"
+    assert "wine" in [item["name"] for item in download["host_dependencies"]]
+    missing = call("deps-install", name, "--only", "vcredist", "--dry-run", "--offline", ok=False)
     assert missing == dict(ok=False, error="missing_local_source",
                            missing=[str(cache / "vcredist/vc_redist.x64.exe")])
     assert not cache.exists()

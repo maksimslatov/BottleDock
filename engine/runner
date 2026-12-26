@@ -80,6 +80,9 @@ def parse_args():
             selection.add_argument("--preset", choices=("recommended",))
             selection.add_argument("--only", nargs="+", action="extend")
             deps.add_argument("--dry-run", action="store_true")
+            mode = deps.add_mutually_exclusive_group()
+            mode.add_argument("--offline", action="store_true")
+            mode.add_argument("--download-only", action="store_true")
     return parser.parse_args()
 
 
@@ -175,7 +178,7 @@ def run_bottle(args):
     if exe.suffix.lower() != ".exe":
         raise ValueError("Bir .exe dosyası belirtin")
 
-    wine = find_wine()
+    wine, managed = resolve_wine(dependency_cache(), bottle["renderer"])
     command = [wine or "wine", str(exe)]
     env = {
         "WINEPREFIX": bottle["path"],
@@ -183,6 +186,10 @@ def run_bottle(args):
         "MTL_HUD_ENABLED": "1" if args.hud else "0",
         "WINEESYNC": "0" if os.environ.get("WINEESYNC") == "0" else "1",
     }
+    if managed:
+        # GPTK 3 supplies D3D12 directly and does not ship a separate d3d12core.
+        modules = ("dxgi", "d3d11", "d3d12") if bottle["renderer"] == "d3dmetal" else RENDERERS["dxmt"]
+        env["WINEDLLOVERRIDES"] = ",".join(modules) + "=b"
     if args.dry_run:
         return {"env": env, "command": command}
     if not exe.is_file():
@@ -268,7 +275,7 @@ def selected_dependencies(only, profile):
     selected = []
     for token in only:
         for name in token.split(","):
-            if name not in PROBES:
+            if name not in PROBES and name != "wine":
                 raise ValueError(f"Geçersiz bağımlılık: {name}")
             if name in RENDERERS and name != profile["bottle"]["renderer"]:
                 raise ValueError(f"Bottle renderer'ı ile uyumsuz: {name}")
@@ -285,14 +292,210 @@ def dependency_cache():
     return cache
 
 
-def dependency_plan(prefix, selected, cache):
-    wine = find_wine()
+# Only pinned, HTTPS release assets. No URL or shell command comes from a bottle.
+PACKAGES = {
+    "vcredist": (
+        "https://download.visualstudio.microsoft.com/download/pr/c5d455ba-0384-409f-a5c4-c8faba4b0205/"
+        "7ACA0477C32519E54D888102ECF02495C8C05F83D61858A73BF75958DDC29835/VC_redist.x64.exe",
+        "7aca0477c32519e54d888102ecf02495c8c05f83d61858a73bf75958ddc29835"),
+    "dotnet": (
+        "https://download.microsoft.com/download/f/3/a/f3a6af84-da23-40a5-8d1c-49cc10c8e76f/"
+        "ndp48-x86-x64-allos-enu.exe",
+        "0a3a390c47e639d0f7fc65b21195fee6b7f65b066f80f70c60fab191d14b7e40"),
+    "d3dcompiler": (
+        "https://download.microsoft.com/download/B/0/C/B0C80BA3-8AD6-4958-810B-6882485230B5/"
+        "standalonesdk/Installers/61d57a7a82309cd161a854a6f4619e52.cab",
+        "f736e161547095bb8d98c636b85fdfeb4070fefeee3c3745db3ce88f6eb1d9de"),
+    "wine": (
+        "https://github.com/Gcenx/macOS_Wine_builds/releases/download/11.0_1/"
+        "wine-stable-11.0_1-macos-x64.tar.xz",
+        "b50dc50ec7f41d58b115a6b685d4d1315ba3c797bd3aa0f49213f2703cb82388"),
+    "d3dmetal": (
+        "https://github.com/Gcenx/game-porting-toolkit/releases/download/"
+        "Game-Porting-Toolkit-3.0-3/game-porting-toolkit-3.0-3.tar.xz",
+        "d377683937340f914823dbb2e1252b329cbf834ff58907d0293db8cebf0e392e"),
+    "dxmt": (
+        "https://github.com/3Shain/dxmt/releases/download/v0.81/dxmt-v0.81.tar.gz",
+        "476e59eccd974c3dc74510ea8a9d8d923684414ff1a67c3c76d919cc05eccbe3"),
+    "dxvk": (
+        "https://github.com/doitsujin/dxvk/releases/download/v3.2.1/dxvk-3.2.1.tar.gz",
+        "18798917339c189a6b310f7f72a52fb85bbffc3b2c947b7934b5d271e522405c"),
+}
+# Metal implementations ship Wine builtins and matching Unix libraries. Never
+# substitute arbitrary native DLLs for those modules or modify a system Wine.
+STABLE = Path("Wine Stable.app/Contents/Resources/wine/bin/wine")
+RUNTIMES = {
+    "wine": (Path("wine/11.0_1"), STABLE),
+    "dxmt": (Path("dxmt/0.81-wine11"), STABLE),
+    "d3dmetal": (Path("d3dmetal/3.0-3"),
+                 Path("Game Porting Toolkit.app/Contents/Resources/wine/bin/wine64")),
+}
+
+
+def runtime_ready(wine, kind):
+    lib = wine.parent.parent / "lib"
+    required = [wine.parent / "wineserver"]
+    if kind == "d3dmetal":
+        required += [lib / "external/D3DMetal.framework/D3DMetal", lib / "external/libd3dshared.dylib"]
+        for dll in ("dxgi", "d3d11", "d3d12"):
+            required += [lib / f"wine/x86_64-windows/{dll}.dll", lib / f"wine/x86_64-unix/{dll}.so"]
+    elif kind == "dxmt":
+        required += [lib / "wine/x86_64-unix/winemetal.so"]
+        required += [lib / "wine/x86_64-windows" / p.name for p in PROBES["dxmt"]]
+    else:
+        required.append(lib / "libMoltenVK.dylib")
+    return wine.is_file() and os.access(wine, os.X_OK) and all(p.is_file() for p in required)
+
+
+def managed_wine(cache, kind):
+    directory, binary = RUNTIMES[kind]
+    path = checked_path(cache, directory / binary)
+    if runtime_ready(path, kind):
+        return str(path)
+    return None
+
+
+def resolve_wine(cache, renderer):
+    if renderer in ("d3dmetal", "dxmt"):
+        runtime = managed_wine(cache, renderer)
+        if runtime:
+            return runtime, True
+    return managed_wine(cache, "wine") or find_wine(), False
+
+
+def host_checks(wine, renderer, silicon, managed):
+    checks = []
+
+    def add(name, ready, action, required=True):
+        checks.append(dict(name=name, installed=ready, action=action, required=required))
+
+    add("wine", bool(wine), "BottleDock uyumlu Wine paketini kullanıcı dizinine indirir.")
+    if silicon:
+        ready = any(Path(p).exists() for p in (
+            "/Library/Apple/usr/libexec/oah/libRosettaRuntime", "/Library/Apple/usr/libexec/oah/runtime",
+            "/Library/Apple/System/Library/LaunchDaemons/com.apple.oahd.plist"))
+        add("rosetta", ready, "Terminal’de softwareupdate --install-rosetta komutunu çalıştırın.")
+    lib = Path(wine).resolve().parent.parent / "lib" if wine else None
+    if renderer == "dxvk":
+        add("moltenvk", bool(lib and (lib / "libMoltenVK.dylib").is_file()),
+            "MoltenVK içeren Wine Stable indirilir.")
+    else:
+        add(renderer, managed, "Renderer ile uyumlu özel Wine paketi hazırlanır.")
+    gst = Path("GStreamer.framework/Versions/Current/lib/libgstreamer-1.0.dylib")
+    add("gstreamer", bool((lib and (lib / gst).is_file()) or
+                          (Path("/Library/Frameworks") / gst).is_file()),
+        "Video desteği için isteğe bağlı. D3DMetal paketi GStreamer içerir.", False)
+    return checks
+
+
+def fetch_archive(name, destination, log):
+    # The bundled Python has SHA-2 but not OpenSSL. macOS curl uses system TLS.
+    try:
+        from _sha2 import sha256
+    except ImportError:
+        from hashlib import sha256
+    url, expected = PACKAGES[name]
+    log.write(f"GET {url}\n".encode())
+    result = subprocess.run([
+        "/usr/bin/curl", "-q", "--proto", "=https", "--proto-redir", "=https",
+        "--fail", "--silent", "--show-error", "--location", "--max-redirs", "6",
+        "--connect-timeout", "20", "--max-time", "900", "--retry", "2",
+        "--max-filesize", "350000000", "--output", str(destination), url,
+    ], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    if result.returncode:
+        raise ValueError(f"{name} indirilemedi (curl {result.returncode})")
+    digest = sha256()
+    with destination.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    if digest.hexdigest() != expected:
+        raise ValueError(f"{name} SHA-256 doğrulaması başarısız")
+    log.write(f"SHA-256 OK {name}\n".encode())
+
+
+def unpack(archive, output, log, member=None):
+    command = ["/usr/bin/tar", "-xf", str(archive), "-C", str(output)]
+    if member:
+        command.append(member)
+    result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    if result.returncode:
+        raise ValueError(f"Arşiv açılamadı: {archive.name}")
+
+
+def prepare_runtime(kind, cache, temp, archives, log):
+    directory, binary = RUNTIMES[kind]
+    bundle = temp / "runtime"
+    bundle.mkdir()
+    unpack(archives["d3dmetal" if kind == "d3dmetal" else "wine"], bundle, log)
+    if kind == "dxmt":
+        unpack(archives["dxmt"], temp, log)
+        lib = (bundle / binary).parent.parent / "lib/wine"
+        for relative in PROBES["dxmt"]:
+            path = Path("x86_64-windows") / relative.name
+            (temp / "v0.81" / path).replace(lib / path)
+        bridge = Path("x86_64-unix/winemetal.so")
+        (temp / "v0.81" / bridge).replace(lib / bridge)
+    if not runtime_ready(bundle / binary, kind):
+        raise ValueError(f"{kind} Wine paketi eksik")
+    target = cache / directory
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if target.exists():
+        if managed_wine(cache, kind):
+            return
+        raise ValueError(f"Eksik çalışma ortamını taşıyıp tekrar deneyin: {target}")
+    bundle.rename(target)
+
+
+def download_sources(cache, plan, log):
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache, prefix=".download-") as folder:
+        temp = Path(folder)
+        archives = {}
+        for item in plan["downloads"]:
+            name = item["dependency"]
+            archives[name] = temp / name
+            fetch_archive(name, archives[name], log)
+        for source in plan["missing_sources"]:
+            relative = Path(source).relative_to(cache)
+            name = relative.parts[0]
+            target = checked_path(cache, relative)
+            if name == "d3dcompiler":
+                member = "fil3585cb2ea5db13cc0838f8d06b5c9679"
+                unpack(archives[name], temp, log, member)
+                staged = temp / member
+            elif name == "dxvk":
+                member = "dxvk-3.2.1/x64/" + target.name
+                unpack(archives[name], temp, log, member)
+                staged = temp / member
+            else:
+                staged = archives[name]
+            if not native_pe(staged, dll=name not in INSTALLERS):
+                raise ValueError(f"İndirilen dosya geçersiz: {target.name}")
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            staged.replace(target)
+        if plan["runtime"]:
+            prepare_runtime(plan["runtime"], cache, temp, archives, log)
+
+
+def dependency_plan(prefix, selected, cache, renderer, silicon, offline=False):
+    wine, managed = resolve_wine(cache, renderer)
+    checks = host_checks(wine, renderer, silicon, managed)
+    missing_host = [c["name"] for c in checks if c["required"] and not c["installed"]]
     missing = {}
     sources = []
     steps = []
+    packages = []
+    runtime = None
     for name in selected:
+        if name == "wine" or (managed and name == renderer):
+            continue
         files = missing_files(prefix, name)
         if not files:
+            continue
+        if name in ("d3dmetal", "dxmt") and not offline and not all(
+                native_pe(checked_path(cache, Path(name) / file.name)) for file in files):
+            runtime = name
+            missing[name] = []
             continue
         missing[name] = [str(file) for file in files]
         if name in INSTALLERS:
@@ -300,19 +503,33 @@ def dependency_plan(prefix, selected, cache):
             source = checked_path(cache, Path(name) / filename)
             if not native_pe(source, dll=False):
                 sources.append(str(source))
+                packages.append(name)
             steps.append({"dependency": name, "command": [wine or "wine", str(source), *flags]})
         else:
             for relative in files:
                 source = checked_path(cache, Path(name) / relative.name)
                 if not native_pe(source):
                     sources.append(str(source))
+                    packages.append(name)
                 steps.append({"dependency": name, "source": str(source), "target": str(relative)})
     if steps and not checked_path(prefix, Path("system.reg")).exists():
         steps.insert(0, {"dependency": "wine", "command": [wine or "wine", "wineboot", "-i"]})
+    needs_wine = "wine" in selected or any("command" in step for step in steps)
+    if not offline and not runtime and ((not wine and (needs_wine or renderer in selected)) or
+                                       ("dxvk" in selected and "moltenvk" in missing_host)):
+        runtime = "wine"
+    if runtime:
+        packages.extend(["wine", "dxmt"] if runtime == "dxmt" else [runtime])
+        directory, binary = RUNTIMES[runtime]
+        for step in steps:
+            if "command" in step:
+                step["command"][0] = str(cache / directory / binary)
+    downloads = [{"dependency": key, "url": PACKAGES[key][0], "sha256": PACKAGES[key][1]}
+                 for key in dict.fromkeys(packages) if not offline]
     return {
-        "wine": wine, "missing_host": [] if wine else ["wine"],
-        "selected": selected, "missing": list(missing),
-        "missing_files": missing, "missing_sources": sources, "plan": steps,
+        "wine": wine, "missing_host": missing_host, "host_dependencies": checks,
+        "selected": selected, "missing": list(missing), "downloads": downloads,
+        "runtime": runtime, "missing_files": missing, "missing_sources": sources, "plan": steps,
     }
 
 
@@ -351,7 +568,7 @@ def install_dependencies(prefix, plan, log):
             raise ValueError(f"{name} çıkış kodu {result.returncode}")
         if name in INSTALLERS and missing_files(prefix, name):
             raise ValueError(f"Kurulum doğrulanamadı: {name}")
-    for name in plan["selected"]:
+    for name in plan["missing"]:
         if missing_files(prefix, name):
             raise ValueError(f"Kurulum doğrulanamadı: {name}")
 
@@ -361,13 +578,20 @@ def dependencies(args):
     prefix = Path(bottle["path"])
     cache = dependency_cache()
     profile = {**recommend(bottle, args.game), "cache_dir": str(cache)}
-    if args.action == "deps-recommend":
-        return profile
     selected = selected_dependencies(getattr(args, "only", None), profile)
-    plan = dependency_plan(prefix, selected, cache)
+    offline = getattr(args, "offline", False)
+
+    def inspect():
+        return dependency_plan(prefix, selected, cache, bottle["renderer"],
+                               profile["apple_silicon"], offline)
+
+    plan = inspect()
+    if args.action == "deps-recommend":
+        return {**profile, "host_dependencies": plan["host_dependencies"],
+                "missing_host": plan["missing_host"], "downloads": plan["downloads"]}
     if args.action == "deps-check":
         return {**profile, **plan}
-    if plan["missing_sources"]:
+    if offline and plan["missing_sources"]:
         error = MissingLocalSource(plan["missing_sources"])
         if not args.dry_run:
             with open_log(log_path(bottle)) as log:
@@ -377,16 +601,30 @@ def dependencies(args):
         return {**profile, **plan, "dry_run": True}
 
     path = log_path(bottle)
+    downloaded = [item["dependency"] for item in plan["downloads"]]
     with open_log(path) as log:
         log.write((json.dumps({"action": args.action, "selected": selected}) + "\n").encode())
         try:
-            install_dependencies(prefix, plan, log)
+            if plan["runtime"] == "d3dmetal" and not profile["apple_silicon"]:
+                raise ValueError("D3DMetal için Apple Silicon gerekir.")
+            if downloaded:
+                download_sources(cache, plan, log)
+                plan = inspect()
+                if plan["downloads"] or plan["missing_sources"]:
+                    raise ValueError("İndirilen paketler doğrulanamadı")
+            if not args.download_only:
+                if "rosetta" in plan["missing_host"]:
+                    raise ValueError("Rosetta eksik. Terminal: softwareupdate --install-rosetta")
+                if "wine" in selected and not plan["wine"]:
+                    raise ValueError("Wine eksik. Çevrimdışı modu kapatın.")
+                install_dependencies(prefix, plan, log)
         except (OSError, ValueError) as exc:
             log.write((str(exc) + "\n").encode())
             raise ValueError(f"{exc}. Log: {path}") from exc
         log.write(b"deps-install OK\n")
-    return {**profile, "selected": selected, "dry_run": False,
-            "installed": plan["missing"], "log": str(path)}
+    return {**profile, "selected": selected, "dry_run": False, "downloaded": downloaded,
+            "host_dependencies": plan["host_dependencies"], "missing_host": plan["missing_host"],
+            "installed": [] if args.download_only else plan["missing"], "log": str(path)}
 
 
 def dispatch(args):

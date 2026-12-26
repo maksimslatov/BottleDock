@@ -17,7 +17,7 @@ Her çağrı stdout'a tek bir JSON nesnesi yazar. Başarıda `ok` değeri `true`
 - `run`, PATH üzerinde önce `wine`, ardından `wine64` arar. Programın dizininde çalışır ve işlem bitene kadar bekler. Başarıda `exit_code` ve mutlak `log` yolunu döndürür. GUI bu çağrıyı ana iş parçacığının dışında yapabilir.
 - `logs`, `logs/<ad>.log` içindeki birleşik stdout ve stderr çıktısının son 64 KiB bölümünü `logs` alanında metin olarak verir. Henüz log yoksa bu alan boş metindir.
 
-## Bağımlılıklar
+## Bağımlılıklar ve indirme
 
 ```sh
 ./engine/runner deps-recommend "Oyun 1" --game gtav
@@ -39,21 +39,44 @@ Her çağrı stdout'a tek bir JSON nesnesi yazar. Başarıda `ok` değeri `true`
 | `selected`, `missing` | Kontrol edilen bağımlılıklar ve bunlardan eksik olanların adları |
 | `missing_files` | Bağımlılık adına göre prefix içinde eksik veya uyumsuz DLL yolları |
 | `missing_sources` | Kurulum için gerekli eksik veya geçersiz yerel dosyaların mutlak yolları |
+| `host_dependencies` | Mac bileşenlerinin adı, kurulum durumu, gereklilik bilgisi ve eksikse yapılacak işlem |
+| `downloads` | İndirilecek her paketin adı, HTTPS adresi ve beklenen SHA-256 değeri |
+| `runtime` | Hazırlanacak Wine dağıtımı veya `null` |
 | `plan` | Sırayla çalıştırılacak komutlar veya DLL kaynağı ile prefix'e göre hedef yol |
 
 Varsayılan seçim `--preset recommended` olur. Bunun yerine `--only` ile virgül veya boşlukla ayrılmış adlar seçilebilir. Başka bir renderer'ın DLL'leri kurulamaz.
 
-### Yerel cache
+### Paket kaynakları ve Mac desteği
 
-Varsayılan dizin `~/Library/Application Support/WineLauncher/cache/deps` olur. `WINE_LAUNCHER_DEPS_CACHE` doluysa yalnızca o dizin kullanılır. `~` kullanıcının ev dizinine, göreli yollar komutun çalıştırıldığı dizine göre açılır. CLI cache dizinini oluşturmaz ve dosya indirmez. Eski `engine/deps/` dizini otomatik taranmaz.
+`deps-install` eksik dosyaları önce `~/Library/Application Support/WineLauncher/cache/deps` altında arar. Dolu bir `WINE_LAUNCHER_DEPS_CACHE` değişkeni bu kökü değiştirir. `~` ev dizinine göre, göreli yollar çalışma dizinine göre açılır.
 
 ```sh
-export WINE_LAUNCHER_DEPS_CACHE="$HOME/Wine Cache"
-./engine/runner deps-check "Oyun 1"
-./engine/runner deps-install "Oyun 1" --only vcredist --dry-run
+./engine/runner deps-install "Oyun 1" --dry-run
+./engine/runner deps-install "Oyun 1" --download-only
+./engine/runner deps-install "Oyun 1" --offline
+./engine/runner deps-install "Oyun 1" --only wine
 ```
 
-Güvendiğiniz kaynaklardan edindiğiniz dosyaları aşağıdaki alt dizinlere yerleştirin. `dotnet/` yalnızca `--only dotnet` seçildiğinde gerekir.
+- `--dry-run` indirmeleri, sistem gereksinimlerini ve kurulum planını dosya yazmadan döndürür.
+- `--download-only` indirilen arşivleri doğrular ve kullanıcıya özel çalışma ortamlarını cache içinde hazırlar. Windows yükleyicilerini başlatmaz.
+- `--offline` indirme yapmaz. Kaynak eksikse `missing_local_source` ve mutlak dosya yollarını içeren `missing` dizisini döndürür.
+- Varsayılan işlem gerekli paketleri HTTPS üzerinden indirir. Geçici dosyaların SHA-256 değerlerini kontrol ederek doğrulanan kaynakları cache'e taşır. Ardından planı yeniden hesaplar, Wine ile kurulumu çalıştırır ve prefix'i doğrular. `downloaded` hazırlanan paketleri, `installed` prefix'e kurulan bileşenleri gösterir. Bir hata oluşursa tamamlanan adımlar geri alınmaz.
+
+| Bileşen | Kaynak ve kapsam |
+| --- | --- |
+| vcredist | [Microsoft VC++ x64](https://aka.ms/vc14/vc_redist.x64.exe) yükleyicisinin sabitlenmiş sürümü |
+| d3dcompiler | Microsoft Windows SDK CAB paketinden x64 `d3dcompiler_47.dll` |
+| dotnet | İsteğe bağlı Microsoft .NET Framework 4.8 çevrimdışı yükleyicisi |
+| d3dmetal | [Gcenx Game Porting Toolkit 3.0-3](https://github.com/Gcenx/game-porting-toolkit/releases/tag/Game-Porting-Toolkit-3.0-3) içindeki Wine, D3DMetal ve GStreamer |
+| dxmt | [DXMT 0.81](https://github.com/3Shain/dxmt/releases/tag/v0.81) ve winemetal.so ile özel Wine Stable kopyası |
+| dxvk | [DXVK 3.2.1](https://github.com/doitsujin/dxvk/releases/tag/v3.2.1) x64 DLL’leri ve MoltenVK desteği |
+| wine | Gerektiğinde [Gcenx Wine Stable 11.0_1](https://github.com/Gcenx/macOS_Wine_builds/releases/tag/11.0_1) |
+| rosetta | Apple Silicon üzerinde x86_64 Wine için gerekir. Eksikse Terminal’de `softwareupdate --install-rosetta` ile Apple'ın adımlarını izleyin. |
+| gstreamer | Medya desteği için isteğe bağlı [macOS çalışma ortamı](https://gstreamer.freedesktop.org/download/) |
+
+Yönetilen D3DMetal ve DXMT ortamları eşleşen Wine modüllerini kullanır. GPTK 3 için ayrı bir `d3d12core.dll` gerekmez. İndirilen bileşenlerin lisanslarını kaynak sayfalarından inceleyin. Paket adresleri ve SHA-256 değerleri `engine/runner` içindeki `PACKAGES` tablosundadır. Yeni bir sürüm farklı bir özetle gelirse indirme doğrulaması durur.
+
+### Elle sağlanan kaynaklar
 
 | Ad | `cache_dir` altındaki kaynak | Prefix'teki denetim |
 | --- | --- | --- |
@@ -66,19 +89,11 @@ Güvendiğiniz kaynaklardan edindiğiniz dosyaları aşağıdaki alt dizinlere y
 
 Denetim 64 bit Windows prefix'ini varsayar. `.NET` yolu `drive_c/windows/` altındadır. Diğer DLL'ler `drive_c/windows/system32/` içinde aranır. PE başlığı ve mimari kontrol edilir. Wine'ın yerleşik DLL'leri ve yer tutucuları native DLL sayılmaz. Bu denetim dosyanın üreticisini, imzasını, sürümünü veya aynı adlı DLL'nin hangi renderer'a ait olduğunu doğrulamaz. Renderer profilleri CLI'ın tüm DLL tercihlerini kapsar. Wine'a gömülü renderer'lar ve macOS tarafındaki Metal/Vulkan bileşenleri ayrıca yapılandırılmalıdır.
 
-`deps-install` yalnızca prefix'te eksik olan bileşenler için kaynak arar. Bir kaynak eksik veya geçersizse hem gerçek kurulum hem de `--dry-run` Wine başlatılmadan çıkış kodu 1 ile durur. Örneğin yukarıdaki önizleme şu yanıtı verebilir.
-
-```json
-{"ok":false,"error":"missing_local_source","missing":["/Volumes/Data/Wine Cache/vcredist/vc_redist.x64.exe"]}
-```
-
-Kaynaklar hazırsa `--dry-run` Wine başlatmadan ve log dahil hiçbir dosya yazmadan planı döndürür. Gerçek kurulumda yeni prefix için önce `wineboot -i` çalışır. CLI yerel yükleyicileri seçili `WINEPREFIX` içinde çalıştırır, eksik native DLL'leri kopyalar ve sonucu tekrar denetler. Başarılı yanıtta `installed` o çağrıda kurulan adları verir. Zaten kuruluysa liste boş olur. İşlem adımları, yükleyici çıktısı ve hatalar `logs/<ad>.log` dosyasına eklenir. Çalışma sırasında oluşan hatalarda tamamlanmış adımlar geri alınmaz.
-
 ## Grafik ve eşzamanlama
 
 `WINEPREFIX` seçilen bottle'a işaret eder. `--hud` ile `MTL_HUD_ENABLED=1`, aksi halde `0` olur. `WINEESYNC` varsayılan olarak `1` değerini alır. Kapatmak için çağıran ortamda `WINEESYNC=0` ayarlayın.
 
-`d3dmetal`, [`dxmt`](https://github.com/3Shain/dxmt/wiki/DXMT-Installation-Guide-for-Geeks) ve [`dxvk`](https://github.com/doitsujin/dxvk#how-to-use) seçenekleri `WINEDLLOVERRIDES` üzerinden DLL yükleme sırasını belirler. İlgili renderer ve uyumlu Wine kurulumu ayrıca gerekir. CLI bileşen indirmez. Native DLL bulunamazsa Wine yerleşik bileşenlerine dönebilir.
+Yönetilen Wine yolu renderer'a göre seçilir. D3DMetal ve DXMT ortamlarında `WINEDLLOVERRIDES` yerleşik modülleri seçer. Elle kurulan native DLL’ler ve DXVK için native önceliği kullanılır. Wine ayarları ve DLL denetimi oyun uyumluluğunu garanti etmez.
 
 ## Testler
 

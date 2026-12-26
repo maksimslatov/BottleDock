@@ -11,7 +11,7 @@ struct WineLauncherApp: App {
         Window("BottleDock", id: "launcher") {
             LauncherView(launcher: launcher)
         }
-        .defaultSize(width: 620, height: 520)
+        .defaultSize(width: 660, height: 600)
         .windowResizability(.contentMinSize)
     }
 }
@@ -107,14 +107,20 @@ struct LauncherView: View {
 
     private var dependencyRow: some View {
         HStack(spacing: 10) {
-            Button("En İyi Bağımlılıkları Seç") {
+            Button("Bağımlılıkları Denetle") {
                 Task { await launcher.dependencies(.recommend) }
             }
             .help("Seçili bottle için önerilen profili gösterir.")
-            Button("Eksik Bağımlılıkları Yükle") {
+            Button(launcher.dryRun ? "Planı Göster" : "Eksikleri İndir ve Yükle") {
                 Task { await launcher.dependencies(.install) }
             }
-            .help(launcher.dryRun ? "Kurulum planını gösterir." : "Eksik bileşenleri yerel kaynaklardan yükler.")
+            .help(launcher.dryRun ? "Kurulum planını gösterir." : "Eksik paketleri indirir, SHA-256 ile doğrular ve kurar.")
+            Menu("Mac desteği") {
+                Link("Rosetta kurulumu", destination: URL(string: "https://support.apple.com/102527")!)
+                Link("GStreamer indirme", destination: URL(string: "https://gstreamer.freedesktop.org/download/")!)
+                Link("D3DMetal ve lisans", destination: URL(string: "https://github.com/Gcenx/game-porting-toolkit/releases/tag/Game-Porting-Toolkit-3.0-3")!)
+            }
+            .fixedSize()
             if case .dependencies = launcher.activity {
                 ProgressView().controlSize(.small)
             }
@@ -161,7 +167,7 @@ struct LauncherView: View {
     private var panelTitle: String {
         switch launcher.activity {
         case .dependencies(.recommend): "Profil belirleniyor…"
-        case .dependencies(.install): launcher.dryRun ? "Kurulum planı hazırlanıyor…" : "Bağımlılıklar yükleniyor…"
+        case .dependencies(.install): launcher.dryRun ? "Kurulum planı hazırlanıyor…" : "Paketler indiriliyor, doğrulanıyor ve kuruluyor…"
         default: launcher.dependencyResult?.title ?? (launcher.preview == nil ? "Günlük" : "Dry Run")
         }
     }
@@ -204,7 +210,7 @@ struct LauncherView: View {
             }
             .defaultScrollAnchor(showingLogs && message == nil && !launcher.logs.isEmpty ? .bottom : .top)
             .id(showingLogs && message == nil)
-            .frame(height: 96)
+            .frame(height: 155)
             .background(.background, in: RoundedRectangle(cornerRadius: 8))
         }
     }
@@ -223,10 +229,19 @@ extension DependencyResult {
         switch self {
         case .recommendation(let info):
             return "\(info.bottle.name) · \(info.bottle.renderer) · \(info.profile)\n"
-                + info.recommended.joined(separator: ", ")
+                + "Windows · " + info.recommended.joined(separator: ", ") + "\n"
+                + info.hostDependencies.map { item in
+                    let status = item.installed ? "Hazır" : (item.required ? "Eksik" : "İsteğe bağlı")
+                    return "\(status) · \(item.name)" + (item.installed ? "" : " · \(item.action)")
+                }.joined(separator: "\n")
+                + (info.downloads.isEmpty ? "" : "\nİndirilecek · " + info.downloads.map(\.dependency).joined(separator: ", "))
         case .dryRun(let preview):
-            guard !preview.missing.isEmpty else { return "Eksik bağımlılık yok." }
-            var lines = ["Eksik bağımlılıklar · " + preview.missing.joined(separator: ", ")]
+            var lines = (preview.downloads ?? []).map {
+                "İndir · \($0.dependency) · \($0.url.host ?? "")"
+            }
+            if !preview.missing.isEmpty {
+                lines.append("Eksik bağımlılıklar · " + preview.missing.joined(separator: ", "))
+            }
             if !preview.missingHost.isEmpty {
                 lines.append("Sistemde eksik · " + preview.missingHost.joined(separator: ", "))
             }
@@ -237,7 +252,7 @@ extension DependencyResult {
                     lines.append("\(step.dependency) · \(source) → \(target)")
                 }
             }
-            return lines.joined(separator: "\n")
+            return lines.isEmpty ? "Eksik bağımlılık yok." : lines.joined(separator: "\n")
         case .installed(let names):
             return names.isEmpty ? "Eksik bağımlılık yok." : "Yüklendi · " + names.joined(separator: ", ")
         }

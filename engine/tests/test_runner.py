@@ -1,3 +1,5 @@
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -206,26 +208,32 @@ class DependencyTests(RunnerCase):
                                      ["vcredist", renderer, "d3dcompiler"])
 
     def test_missing_sources_and_preview(self):
-        for renderer, specific in [("dxmt", "winemetal"), ("d3dmetal", "d3d12"), ("dxvk", "d3d9")]:
+        for renderer in ("dxmt", "d3dmetal", "dxvk"):
             bottle = self.create(renderer, renderer)["bottle"]
             args = [renderer, "--game", "gtav"]
             profile = self.invoke("deps-recommend", *args)
             check = self.invoke("deps-check", "--bottle", *args)
-            preview = self.invoke("deps-install", *args, "--preset", "recommended",
-                                  "--dry-run", ok=False)
+            preview = self.invoke("deps-install", *args, "--preset", "recommended", "--dry-run")
+            self.assertEqual(preview, {**check, "dry_run": True})
+            packages = [item["dependency"] for item in preview["downloads"]]
+            self.assertIn(renderer, packages)
+            self.assertIn("vcredist", packages)
+            self.assertIn("d3dcompiler", packages)
+            self.assertEqual("wine" in packages, renderer != "d3dmetal")
+            self.assertTrue(all(item["url"].startswith("https://") and len(item["sha256"]) == 64
+                                for item in preview["downloads"]))
             self.assertEqual(check["profile"], profile["profile"])
             self.assertEqual(profile["cache_dir"], str(self.sources))
             self.assertEqual(check["cache_dir"], str(self.sources))
             self.assertEqual(check["missing"], profile["recommended"])
-            self.assertEqual(preview, {"ok": False, "error": "missing_local_source",
-                                       "missing": check["missing_sources"]})
-            self.assertIn("drive_c/windows/system32/" + specific + ".dll",
-                          check["missing_files"][renderer])
-            self.assertIn(str(self.sources / renderer / "dxgi.dll"), check["missing_sources"])
-            self.assertIn(str(self.sources / "vcredist/vc_redist.x64.exe"), preview["missing"])
-            self.assertIn(str(self.sources / "d3dcompiler/d3dcompiler_47.dll"), preview["missing"])
+            if renderer == "dxvk":
+                self.assertIn("drive_c/windows/system32/d3d9.dll", check["missing_files"][renderer])
+            else:
+                self.assertEqual(check["runtime"], renderer)
+                self.assertFalse(any("dxgi.dll" in path for path in check["missing_sources"]))
             self.assertIsNone(check["wine"])
-            self.assertEqual(check["missing_host"], ["wine"])
+            self.assertIn("wine", check["missing_host"])
+            self.assertIn("gstreamer", [item["name"] for item in check["host_dependencies"]])
             self.assertEqual([p.name for p in Path(bottle["path"]).iterdir()], [".renderer"])
         self.assertFalse((self.root / "logs").exists())
         self.assertFalse(self.sources.exists())
@@ -236,7 +244,7 @@ class DependencyTests(RunnerCase):
         write_pe(self.runner.parent / "deps/vc_redist.x64.exe", dll=False)
         self.env["WINE_LAUNCHER_DEPS_CACHE"] = "~/Özel Cache"
         cache = self.root / "Özel Cache"
-        args = ["deps-install", "Oyun", "--only", "vcredist"]
+        args = ["deps-install", "Oyun", "--offline", "--only", "vcredist"]
         self.assertEqual(self.invoke("deps-check", "Oyun")["cache_dir"], str(cache))
         self.assertEqual(self.invoke("deps-recommend", "Oyun")["cache_dir"], str(cache))
         error = {"ok": False, "error": "missing_local_source", "missing": [str(cache / filename)]}
@@ -254,7 +262,7 @@ class DependencyTests(RunnerCase):
         write_pe(self.system / "dxgi.dll")
         write_pe(cache / "dxmt/d3d11.dll")
         write_pe(cache / "dxvk/d3d10core.dll")
-        error = self.invoke("deps-install", "Oyun", "--only", "dxmt", ok=False)
+        error = self.invoke("deps-install", "Oyun", "--offline", "--only", "dxmt", ok=False)
         self.assertEqual(error["missing"], [str(cache / "dxmt/d3d10core.dll"),
                                             str(cache / "dxmt/winemetal.dll")])
         self.assertFalse((self.system / "d3d11.dll").exists())
@@ -273,7 +281,7 @@ class DependencyTests(RunnerCase):
         self.fake_wine()
         write_pe(self.sources / "vcredist/vc_redist.x64.exe", dll=False, machine=0x14C)
         write_pe(self.sources / "dxmt/dxgi.dll", machine=0x14C)
-        args = ["deps-install", "Oyun", "--only", "vcredist,dxmt", "--only", "dxmt"]
+        args = ["deps-install", "Oyun", "--offline", "--only", "vcredist,dxmt", "--only", "dxmt"]
         preview = self.invoke(*args, "--dry-run", ok=False)
         self.assertEqual(self.invoke(*args, ok=False), preview)
         dlls = ("dxgi.dll", "d3d11.dll", "d3d10core.dll", "winemetal.dll")
@@ -287,11 +295,13 @@ class DependencyTests(RunnerCase):
         args = ["deps-install", "Oyun", "--only", "d3dcompiler"]
         preview = self.invoke(*args, "--dry-run")
         self.assertEqual(preview["missing_sources"], [])
-        self.assertEqual(preview["missing_host"], ["wine"])
-        self.assertIn("wine64", self.invoke(*args, ok=False)["error"])
+        self.assertIn("wine", preview["missing_host"])
+        self.assertEqual(preview["downloads"][0]["dependency"], "wine")
+        self.assertIn("wine64", self.invoke(*args, "--offline", ok=False)["error"])
         self.assertFalse(self.system.exists())
 
     def test_only_missing_dlls_are_replaced(self):
+        self.fake_wine()
         (self.prefix / "system.reg").touch()
         write_pe(self.system / "dxgi.dll")
         dxgi = (self.system / "dxgi.dll").stat()
@@ -372,3 +382,69 @@ esac
         self.sources.symlink_to(self.root)
         self.assertIn("sembolik", self.invoke("deps-install", "Oyun", ok=False)["error"])
         self.assertFalse((self.root / "windows").exists())
+
+    def test_download_checksum_failure_does_not_publish(self):
+        functions = runpy.run_path(str(self.runner))
+        fetch = functions["download_sources"]
+        target = self.sources / "vcredist/vc_redist.x64.exe"
+        preview = {"downloads": [{"dependency": "vcredist"}],
+                   "runtime": None, "missing_sources": [str(target)]}
+
+        def wrong_file(cmd, **kwargs):
+            self.assertEqual(cmd[0], "/usr/bin/curl")
+            self.assertIn("=https", cmd)
+            write_pe(Path(cmd[cmd.index("--output") + 1]), dll=False)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with patch("subprocess.run", side_effect=wrong_file):
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                fetch(self.sources, preview, io.BytesIO())
+            self.assertEqual(list(self.sources.iterdir()), [])
+            script = self.root / "valid"
+            write_pe(script, dll=False)
+            digest = hashlib.sha256(script.read_bytes()).hexdigest()
+            with patch.dict(fetch.__globals__["PACKAGES"], vcredist=("https://example.org/", digest)):
+                fetch(self.sources, preview, io.BytesIO())
+            self.assertEqual(target.read_bytes(), script.read_bytes())
+        self.assertFalse(self.system.exists())
+
+    def test_host_only_download_preview(self):
+        args = ["deps-install", "Oyun", "--only", "wine", "--dry-run"]
+        preview = self.invoke(*args)
+        self.assertEqual([d["dependency"] for d in preview["downloads"]], ["wine"])
+        self.assertEqual(preview["plan"], [])
+        self.fake_wine()
+        self.assertEqual(self.invoke(*args)["downloads"], [])
+        self.assertFalse(self.sources.exists())
+
+    def test_cached_download_only_never_starts_wine(self):
+        self.fake_wine()
+        write_pe(self.sources / "vcredist/vc_redist.x64.exe", dll=False)
+        result = self.invoke("deps-install", "Oyun", "--only", "vcredist", "--download-only")
+        self.assertEqual(result["downloaded"], [])
+        self.assertEqual(result["installed"], [])
+        self.assertNotIn("diagnostic", Path(result["log"]).read_text())
+        self.assertEqual(list(self.prefix.iterdir()), [self.prefix / ".renderer"])
+
+    def test_managed_gptk_supplies_builtins_instead_of_loose_dlls(self):
+        self.create("Metal", "d3dmetal")
+        root = self.sources / "d3dmetal/3.0-3/Game Porting Toolkit.app/Contents/Resources/wine"
+        for path in ["bin/wine64", "bin/wineserver", "lib/external/D3DMetal.framework/D3DMetal",
+                     "lib/external/libd3dshared.dylib"]:
+            target = root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.touch(mode=0o700)
+        for name in ("dxgi", "d3d11", "d3d12"):
+            for folder, ext in [("x86_64-windows", ".dll"), ("x86_64-unix", ".so")]:
+                target = root / "lib/wine" / folder / (name + ext)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.touch()
+        self.fake_wine()
+        check = self.invoke("deps-check", "Metal")
+        self.assertEqual(check["wine"], str(root / "bin/wine64"))
+        self.assertNotIn("d3dmetal", check["missing"])
+        self.assertNotIn("d3dmetal", check["missing_host"])
+        run = self.invoke("run", "--bottle", "Metal", "--exe", "game.exe", "--dry-run")
+        self.assertEqual(run["command"][0], check["wine"])
+        self.assertEqual(run["env"]["WINEDLLOVERRIDES"], "dxgi,d3d11,d3d12=b")
+        self.assertNotEqual(self.invoke("deps-check", "Oyun")["wine"], check["wine"])

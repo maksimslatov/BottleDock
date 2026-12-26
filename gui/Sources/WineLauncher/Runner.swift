@@ -11,10 +11,24 @@ struct Preview: Decodable, Sendable {
     let env: [String: String]
 }
 
+struct HostComponent: Decodable, Sendable {
+    let name: String
+    let installed: Bool
+    let required: Bool
+    let action: String
+}
+
+struct Download: Decodable, Sendable {
+    let dependency: String
+    let url: URL
+}
+
 struct DependencyProfile: Decodable, Sendable {
     let profile: String
     let bottle: Bottle
     let recommended: [String]
+    let hostDependencies: [HostComponent]
+    let downloads: [Download]
 }
 
 struct DependencyPlan: Decodable, Sendable {
@@ -27,6 +41,7 @@ struct DependencyPlan: Decodable, Sendable {
 
     let missing: [String]
     let missingHost: [String]
+    let downloads: [Download]?
     let plan: [Step]
 }
 
@@ -89,8 +104,16 @@ struct Runner: Sendable {
         if dryRun {
             return .dryRun(try await call(args + ["--dry-run"], as: DependencyPlan.self))
         }
-        struct Installation: Decodable { let installed: [String] }
-        return .installed(try await call(args, as: Installation.self).installed)
+        struct Installation: Decodable {
+            let installed: [String]
+            let downloaded: [String]?
+        }
+        let result = try await call(args, as: Installation.self)
+        var names = result.installed
+        for component in result.downloaded ?? [] where !names.contains(component) {
+            names.append(component)
+        }
+        return .installed(names)
     }
 
     private struct Status: Decodable {
