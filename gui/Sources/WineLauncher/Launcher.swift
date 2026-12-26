@@ -4,7 +4,8 @@ import Observation
 @MainActor
 @Observable
 final class Launcher {
-    enum Activity { case listing, creating, running }
+    enum DependencyAction { case recommend, install }
+    enum Activity: Equatable { case listing, creating, running, dependencies(DependencyAction) }
 
     private let runner: Runner
     private(set) var activity: Activity?
@@ -25,10 +26,14 @@ final class Launcher {
         didSet { preview = nil }
     }
     var dryRun = false {
-        didSet { preview = nil }
+        didSet {
+            preview = nil
+            if case .dryRun = dependencyResult { dependencyResult = nil }
+        }
     }
     var errorMessage: String?
     private(set) var preview: Preview?
+    private(set) var dependencyResult: DependencyResult?
     private(set) var logs = ""
     private(set) var logError: String?
     private(set) var logRequest = UUID()
@@ -58,6 +63,7 @@ final class Launcher {
         activity = .creating
         defer { activity = nil }
         errorMessage = nil
+        dependencyResult = nil
         do {
             let created = try await runner.create(name: name, renderer: renderer)
             name = ""
@@ -83,6 +89,7 @@ final class Launcher {
         defer { activity = nil }
         errorMessage = nil
         preview = nil
+        dependencyResult = nil
         do {
             preview = try await runner.run(bottle: selection, exe: exe, hud: hud, dryRun: dryRun)
         } catch {
@@ -91,8 +98,31 @@ final class Launcher {
         if !dryRun { requestLogs() }
     }
 
+    func dependencies(_ action: DependencyAction) async {
+        guard activity == nil, let selection else { return }
+        activity = .dependencies(action)
+        defer { activity = nil }
+        errorMessage = nil
+        preview = nil
+        dependencyResult = nil
+        let previewOnly = dryRun
+        do {
+            switch action {
+            case .recommend:
+                dependencyResult = try await runner.recommendDependencies(bottle: selection)
+            case .install:
+                dependencyResult = try await runner.installDependencies(bottle: selection, dryRun: previewOnly)
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        // Refresh the log written by the installer without discarding the result.
+        if action == .install && !previewOnly { logRequest = UUID() }
+    }
+
     func requestLogs() {
         preview = nil
+        dependencyResult = nil
         logError = nil
         logRequest = UUID()
     }

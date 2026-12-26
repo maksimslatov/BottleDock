@@ -11,6 +11,31 @@ struct Preview: Decodable, Sendable {
     let env: [String: String]
 }
 
+struct DependencyProfile: Decodable, Sendable {
+    let profile: String
+    let bottle: Bottle
+    let recommended: [String]
+}
+
+struct DependencyPlan: Decodable, Sendable {
+    struct Step: Decodable, Sendable {
+        let dependency: String
+        let command: [String]?
+        let source: String?
+        let target: String?
+    }
+
+    let missing: [String]
+    let missingHost: [String]
+    let plan: [Step]
+}
+
+enum DependencyResult: Sendable {
+    case recommendation(DependencyProfile)
+    case dryRun(DependencyPlan)
+    case installed([String])
+}
+
 struct Runner: Sendable {
     let root: URL
 
@@ -49,9 +74,30 @@ struct Runner: Sendable {
         return try await call(["logs", "--bottle", bottle], as: Output.self).logs
     }
 
+    func recommendDependencies(bottle: String) async throws -> DependencyResult {
+        let args = ["deps-recommend", "--bottle", bottle]
+        return .recommendation(try await call(args, as: DependencyProfile.self))
+    }
+
+    func installDependencies(bottle: String, dryRun: Bool) async throws -> DependencyResult {
+        let args = ["deps-install", "--bottle", bottle, "--preset", "recommended"]
+        if dryRun {
+            return .dryRun(try await call(args + ["--dry-run"], as: DependencyPlan.self))
+        }
+        struct Installation: Decodable { let installed: [String] }
+        return .installed(try await call(args, as: Installation.self).installed)
+    }
+
     private struct Status: Decodable {
         let ok: Bool
         let error: String?
+        let missing: [String]?
+
+        var message: String? {
+            guard let error else { return nil }
+            guard error == "missing_local_source", let missing else { return error }
+            return (["Eksik veya geçersiz yerel dosyalar (\(error))"] + missing).joined(separator: "\n")
+        }
     }
 
     private struct Failure: LocalizedError {
@@ -73,20 +119,33 @@ struct Runner: Sendable {
         let stderr = Pipe()
         process.standardOutput = stdout
         process.standardError = stderr
-        try process.run()
-
-        // Drain both pipes while Wine runs. A logs response can exceed the pipe buffer.
+        // Drain both pipes concurrently. Register for exit before launching so
+        // even a short-lived runner cannot finish before we start waiting.
         async let output = read(stdout)
         async let diagnostics = read(stderr)
+        let exitCode: Int32 = try await withCheckedThrowingContinuation { continuation in
+            process.terminationHandler = { task in
+                continuation.resume(returning: task.terminationStatus)
+            }
+            do {
+                try process.run()
+            } catch {
+                // No child will close the writers. Unblock both reads before unwinding.
+                process.terminationHandler = nil
+                try? stdout.fileHandleForWriting.close()
+                try? stderr.fileHandleForWriting.close()
+                continuation.resume(throwing: error)
+            }
+        }
         let (data, errors) = try await (output, diagnostics)
-        process.waitUntilExit()
 
         let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
         let status = try? decoder.decode(Status.self, from: data)
-        guard status?.ok == true, process.terminationStatus == 0 else {
+        guard status?.ok == true, exitCode == 0 else {
             let diagnostic = String(decoding: errors, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             let stderrStatus = try? decoder.decode(Status.self, from: errors)
-            throw Failure(message: status?.error ?? stderrStatus?.error ??
+            throw Failure(message: status?.message ?? stderrStatus?.message ??
                 (diagnostic.isEmpty ? "Runner geçersiz yanıt verdi." : diagnostic))
         }
         guard let value = try? decoder.decode(type, from: data) else {
